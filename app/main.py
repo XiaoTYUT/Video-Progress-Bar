@@ -30,7 +30,10 @@ def main() -> int:
     app.setApplicationName("视频生成工具包")
 
     engine = QQmlApplicationEngine()
-    engine.rootContext().setContextProperty("bridge", Bridge())
+    # 必须持有引用: setContextProperty 不转移所有权,
+    # 临时对象被 Python 回收后 QML 侧 bridge 会变成 null
+    bridge = Bridge(engine)
+    engine.rootContext().setContextProperty("bridge", bridge)
     engine.load(str(APP_DIR / "qml" / "Main.qml"))
     if not engine.rootObjects():
         print("QML 加载失败", file=sys.stderr)
