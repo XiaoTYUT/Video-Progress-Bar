@@ -39,7 +39,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     clip: true
-                    model: ["视频进度条", "视频倍速", "视频插帧"]
+                    model: ["视频进度条", "视频倍速", "视频插帧", "视频超分"]
                     currentIndex: 0
                     delegate: ItemDelegate {
                         width: ListView.view.width
@@ -65,6 +65,7 @@ ApplicationWindow {
             ProgressBarPage {}
             SpeedPage {}
             InterpPage {}
+            UpscalePage {}
         }
     }
 }

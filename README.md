@@ -2,11 +2,14 @@
 
 面向视频制作场景的桌面工具包，基于 **Python + PySide6 (QML)**。目标是持续收纳各类视频生成/处理小工具，统一在一个桌面应用里使用。
 
-当前已内置第一个工具：
+当前已内置工具：
 
 - **视频进度条生成器** —— 根据章节时间段文件，一键生成**带章节标注的视频进度条**，同时输出白底 MP4 与透明 MOV
+- **视频倍速** —— 批量倍速转换（帧级无损，只改时间戳不丢帧），音视频同步
+- **视频插帧** —— 30fps 丝滑转 60fps：优先 RIFE AI 光流插帧（GPU），兜底 ffmpeg 运动补偿
+- **视频超分** —— Real-ESRGAN AI 放大，1080P → 4K（2 倍）或 8K（4 倍）
 
-工具同时保留完整命令行（CLI）用法，方便脚本化与批量处理。
+进度条工具同时保留完整命令行（CLI）用法，方便脚本化与批量处理。
 
 ## 桌面应用（GUI）
 
@@ -25,6 +28,12 @@ python app/main.py
   - **输出参数**：分辨率预设（1080p 全幅 / 窄幅 1920×270 条带）、帧率、MP4 / MOV / WebM 格式勾选、章节标题开关、播放头 GIF（默认内置小驴）
   - **单帧预览**：指定时间点（秒 / `MM:SS`），白底 / 透明背景切换，秒出图先看效果
   - **视频渲染**：后台线程渲染，实时进度百分比，可随时取消，日志滚动显示，完成后一键打开输出目录
+- 倍速 / 插帧 / 超分工具页（同一套交互范式）：
+  - **批量队列**：多选添加或整体拖放视频文件，逐文件状态与进度条
+  - **参数区**：倍速与目标帧率 / 插帧目标帧率与引擎 / 超分放大倍数，输出目录可选
+  - **后台线程**串行处理，整体进度、随时取消、日志滚动，完成后一键打开输出目录
+
+> 插帧与超分依赖外部 AI 二进制（体积大，未入库）：把 [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) 和 [realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN) 的 Windows 发行包解压到 `tools/` 目录即可，缺省时插帧自动回退 ffmpeg 运动补偿、超分提示不可用。
 
 ## 命令行（CLI）
 
@@ -144,17 +153,27 @@ pip install -r requirements.txt
 ```
 Video-Progress-Bar/
 ├── video_bar.py              # 进度条渲染核心: 时间段解析 + 帧渲染 + CLI (库/GUI 共用)
-├── requirements.txt        # Python 依赖
-├── donkey_hiker_*.gif      # 内置播放头素材(小驴)
-├── app/                    # 桌面应用 (PySide6 + QML)
-│   ├── main.py             #   入口: python app/main.py
-│   ├── backend.py          #   桥接层: QML <-> 渲染核心
-│   ├── render_worker.py    #   QThread 后台渲染线程
+├── video_speed.py            # 倍速转换核心 (setpts 帧级无损)
+├── video_interp.py           # 插帧核心 (RIFE / minterpolate 双引擎)
+├── video_upscale.py          # 超分核心 (Real-ESRGAN)
+├── requirements.txt          # Python 依赖
+├── donkey_hiker_*.gif        # 内置播放头素材(小驴)
+├── tools/                    # 外部 AI 二进制 (不入库, 见上文说明)
+├── app/                      # 桌面应用 (PySide6 + QML)
+│   ├── main.py               #   入口: python app/main.py
+│   ├── backend.py            #   桥接层: QML <-> 各核心模块
+│   ├── render_worker.py      #   QThread 后台渲染线程
+│   ├── speed_worker.py       #   QThread 后台倍速线程
+│   ├── interp_worker.py      #   QThread 后台插帧线程
+│   ├── upscale_worker.py     #   QThread 后台超分线程
 │   └── qml/
 │       ├── Main.qml            # 主窗口: 左侧工具导航 + 右侧页面
-│       └── ProgressBarPage.qml # 进度条工具页
+│       ├── ProgressBarPage.qml # 进度条工具页
+│       ├── SpeedPage.qml       # 倍速工具页
+│       ├── InterpPage.qml      # 插帧工具页
+│       └── UpscalePage.qml     # 超分工具页
 └── examples/
-    └── segments.txt        # 时间段输入示例
+    └── segments.txt          # 时间段输入示例
 ```
 
 ## 工作原理
@@ -180,7 +199,9 @@ A：GUI 里点「生成预览」，或 CLI 用 `--preview`，生成一张 PNG �
 - [x] 图形界面（PySide6 / QML 桌面应用）
 - [x] 透明 WebM 输出
 - [x] 窄幅条带模式（1920×270）与播放头 GIF
+- [x] 视频倍速批量转换
+- [x] 视频插帧（RIFE AI / ffmpeg 运动补偿）
+- [x] 视频超分（Real-ESRGAN AI 放大）
 - [ ] GUI 接入 MOV 多线程分块并行渲染
 - [ ] 颜色、条高、位置等样式参数化
 - [ ] 支持 JSON / CSV / SRT 等更多输入格式
-- [ ] 更多工具入驻（帧率转换、倍速处理等）

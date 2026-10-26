@@ -22,9 +22,11 @@ if str(ROOT) not in sys.path:
 import video_bar  # noqa: E402
 import video_interp  # noqa: E402
 import video_speed  # noqa: E402
+import video_upscale  # noqa: E402
 from interp_worker import InterpWorker  # noqa: E402
 from render_worker import RenderWorker  # noqa: E402
 from speed_worker import SpeedWorker  # noqa: E402
+from upscale_worker import UpscaleWorker  # noqa: E402
 
 EXAMPLE_SEGMENTS = ROOT / "examples" / "segments.txt"
 DEFAULT_MASCOT = ROOT / "donkey_hiker_16-57.gif"
@@ -59,12 +61,18 @@ class Bridge(QObject):
     interpFileProgress = Signal(int, int)      # 行号, 0-100
     interpOverall = Signal(int)                # 整体 0-100
     interpFinished = Signal(bool, str, list)   # ok, 消息, 输出文件列表
+    upscaleLog = Signal(str)                   # 超分日志行
+    upscaleFileState = Signal(int, str)        # 行号, 状态
+    upscaleFileProgress = Signal(int, int)     # 行号, 0-100
+    upscaleOverall = Signal(int)               # 整体 0-100
+    upscaleFinished = Signal(bool, str, list)  # ok, 消息, 输出文件列表
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._worker: RenderWorker | None = None
         self._speed_worker: SpeedWorker | None = None
         self._interp_worker: InterpWorker | None = None
+        self._upscale_worker: UpscaleWorker | None = None
         self._current_file: Path | None = None
 
     # ------------------------------------------------------------------
@@ -377,3 +385,73 @@ class Bridge(QObject):
         if worker is not None and not worker.isRunning():
             worker.deleteLater()
         self.interpFinished.emit(ok, message, outputs)
+
+    # ------------------------------------------------------------------
+    # 视频超分批量处理
+    # ------------------------------------------------------------------
+    @Slot(result=bool)
+    def upscaleAvailable(self) -> bool:
+        """GUI 用来提示超分工具是否就位。"""
+        return video_upscale.upscale_available()
+
+    @Slot("QVariantList", "QVariantMap")
+    def startUpscale(self, files: list, opts: dict) -> None:
+        if self._upscale_worker is not None and self._upscale_worker.isRunning():
+            self.upscaleLog.emit("已有超分任务进行中")
+            return
+        try:
+            scale = int(opts.get("scale", 2))
+        except (TypeError, ValueError):
+            self.upscaleFinished.emit(False, "放大倍数参数无效", [])
+            return
+        if scale not in (2, 4):
+            self.upscaleFinished.emit(False, "放大倍数只支持 2 或 4", [])
+            return
+
+        out_dir = str(opts.get("outDir") or "").strip()
+        if out_dir:
+            try:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self.upscaleFinished.emit(False, f"输出目录不可用: {exc}", [])
+                return
+
+        tasks: list[tuple[Path, Path]] = []
+        for f in files:
+            src = Path(_to_local(str(f)))
+            if not src.exists():
+                self.upscaleLog.emit(f"文件不存在, 跳过: {src}")
+                continue
+            base = Path(out_dir) if out_dir else src.parent
+            tasks.append((src, base / video_upscale.default_output_name(
+                src, scale)))
+        if not tasks:
+            self.upscaleFinished.emit(False, "没有可超分的视频", [])
+            return
+
+        worker = UpscaleWorker(
+            tasks, scale=scale,
+            keep_original=bool(opts.get("keepOriginal", True)),
+        )
+        worker.log.connect(self.upscaleLog)
+        worker.fileState.connect(self.upscaleFileState)
+        worker.fileProgress.connect(self.upscaleFileProgress)
+        worker.overall.connect(self.upscaleOverall)
+        worker.done.connect(self._on_upscale_done)
+        self._upscale_worker = worker
+
+        self.upscaleLog.emit(
+            f"开始批量超分: {len(tasks)} 个视频, {scale} 倍放大")
+        worker.start()
+
+    @Slot()
+    def cancelUpscale(self) -> None:
+        if self._upscale_worker is not None and self._upscale_worker.isRunning():
+            self._upscale_worker.cancel()
+            self.upscaleLog.emit("正在取消…")
+
+    def _on_upscale_done(self, ok: bool, message: str, outputs: list) -> None:
+        worker = self._upscale_worker
+        if worker is not None and not worker.isRunning():
+            worker.deleteLater()
+        self.upscaleFinished.emit(ok, message, outputs)
