@@ -20,7 +20,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import video_bar  # noqa: E402
+import video_interp  # noqa: E402
 import video_speed  # noqa: E402
+from interp_worker import InterpWorker  # noqa: E402
 from render_worker import RenderWorker  # noqa: E402
 from speed_worker import SpeedWorker  # noqa: E402
 
@@ -52,11 +54,17 @@ class Bridge(QObject):
     speedFileProgress = Signal(int, int)       # 行号, 0-100
     speedOverall = Signal(int)                 # 整体 0-100
     speedFinished = Signal(bool, str, list)    # ok, 消息, 输出文件列表
+    interpLog = Signal(str)                    # 插帧日志行
+    interpFileState = Signal(int, str)         # 行号, 状态
+    interpFileProgress = Signal(int, int)      # 行号, 0-100
+    interpOverall = Signal(int)                # 整体 0-100
+    interpFinished = Signal(bool, str, list)   # ok, 消息, 输出文件列表
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._worker: RenderWorker | None = None
         self._speed_worker: SpeedWorker | None = None
+        self._interp_worker: InterpWorker | None = None
         self._current_file: Path | None = None
 
     # ------------------------------------------------------------------
@@ -289,3 +297,83 @@ class Bridge(QObject):
         if worker is not None and not worker.isRunning():
             worker.deleteLater()
         self.speedFinished.emit(ok, message, outputs)
+
+    # ------------------------------------------------------------------
+    # 视频插帧批量处理
+    # ------------------------------------------------------------------
+    @Slot(result=bool)
+    def rifeAvailable(self) -> bool:
+        """GUI 用来决定引擎下拉框是否显示 RIFE 可用。"""
+        exe = video_interp.find_rife_exe()
+        return exe is not None and video_interp.find_rife_model(exe) is not None
+
+    @Slot("QVariantList", "QVariantMap")
+    def startInterp(self, files: list, opts: dict) -> None:
+        if self._interp_worker is not None and self._interp_worker.isRunning():
+            self.interpLog.emit("已有插帧任务进行中")
+            return
+        try:
+            fps = float(str(opts.get("fps", "60")).strip())
+        except ValueError:
+            self.interpFinished.emit(False, "目标帧率参数无效", [])
+            return
+        if not 1 <= fps <= 480:
+            self.interpFinished.emit(False, "目标帧率超出范围", [])
+            return
+        engine = str(opts.get("engine", "auto"))
+        if engine not in ("auto", "rife", "minterpolate"):
+            engine = "auto"
+
+        out_dir = str(opts.get("outDir") or "").strip()
+        if out_dir:
+            try:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self.interpFinished.emit(False, f"输出目录不可用: {exc}", [])
+                return
+
+        tasks: list[tuple[Path, Path]] = []
+        for f in files:
+            src = Path(_to_local(str(f)))
+            if not src.exists():
+                self.interpLog.emit(f"文件不存在, 跳过: {src}")
+                continue
+            base = Path(out_dir) if out_dir else src.parent
+            # 引擎可能因帧率倍率回退, 文件名里的引擎标记按 auto 时的预期引擎写
+            try:
+                src_fps = video_interp.probe_fps(src)
+                actual = video_interp.pick_engine(src_fps, fps, engine)
+            except Exception:
+                actual = "rife" if engine == "rife" else "minterpolate"
+            tasks.append((src, base / video_interp.default_output_name(
+                src, fps, actual)))
+        if not tasks:
+            self.interpFinished.emit(False, "没有可插帧的视频", [])
+            return
+
+        worker = InterpWorker(
+            tasks, target_fps=fps, engine=engine,
+            keep_original=bool(opts.get("keepOriginal", True)),
+        )
+        worker.log.connect(self.interpLog)
+        worker.fileState.connect(self.interpFileState)
+        worker.fileProgress.connect(self.interpFileProgress)
+        worker.overall.connect(self.interpOverall)
+        worker.done.connect(self._on_interp_done)
+        self._interp_worker = worker
+
+        self.interpLog.emit(
+            f"开始批量插帧: {len(tasks)} 个视频 -> {fps:g}fps (引擎: {engine})")
+        worker.start()
+
+    @Slot()
+    def cancelInterp(self) -> None:
+        if self._interp_worker is not None and self._interp_worker.isRunning():
+            self._interp_worker.cancel()
+            self.interpLog.emit("正在取消…")
+
+    def _on_interp_done(self, ok: bool, message: str, outputs: list) -> None:
+        worker = self._interp_worker
+        if worker is not None and not worker.isRunning():
+            worker.deleteLater()
+        self.interpFinished.emit(ok, message, outputs)
