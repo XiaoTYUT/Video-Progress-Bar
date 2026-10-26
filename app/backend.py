@@ -20,7 +20,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import video_bar  # noqa: E402
+import video_speed  # noqa: E402
 from render_worker import RenderWorker  # noqa: E402
+from speed_worker import SpeedWorker  # noqa: E402
 
 EXAMPLE_SEGMENTS = ROOT / "examples" / "segments.txt"
 DEFAULT_MASCOT = ROOT / "donkey_hiker_16-57.gif"
@@ -45,10 +47,16 @@ class Bridge(QObject):
     renderProgress = Signal(int)               # 0-100
     renderLog = Signal(str)                    # 日志行
     renderFinished = Signal(bool, str, list)   # ok, 消息, 输出文件列表
+    speedLog = Signal(str)                     # 倍速转换日志行
+    speedFileState = Signal(int, str)          # 行号, 状态
+    speedFileProgress = Signal(int, int)       # 行号, 0-100
+    speedOverall = Signal(int)                 # 整体 0-100
+    speedFinished = Signal(bool, str, list)    # ok, 消息, 输出文件列表
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._worker: RenderWorker | None = None
+        self._speed_worker: SpeedWorker | None = None
         self._current_file: Path | None = None
 
     # ------------------------------------------------------------------
@@ -216,3 +224,68 @@ class Bridge(QObject):
         if worker is not None and not worker.isRunning():
             worker.deleteLater()
         self.renderFinished.emit(ok, message, outputs)
+
+    # ------------------------------------------------------------------
+    # 视频倍速批量转换
+    # ------------------------------------------------------------------
+    @Slot("QVariantList", "QVariantMap")
+    def startSpeedConvert(self, files: list, opts: dict) -> None:
+        if self._speed_worker is not None and self._speed_worker.isRunning():
+            self.speedLog.emit("已有转换任务进行中")
+            return
+        try:
+            speed = float(str(opts.get("speed", "2")).strip())
+            fps = int(opts.get("fps", 60))
+        except ValueError:
+            self.speedFinished.emit(False, "倍速/帧率参数无效", [])
+            return
+        if not 0.1 <= speed <= 20 or not 1 <= fps <= 240:
+            self.speedFinished.emit(False, "倍速/帧率超出范围", [])
+            return
+
+        out_dir = str(opts.get("outDir") or "").strip()
+        if out_dir:
+            try:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self.speedFinished.emit(False, f"输出目录不可用: {exc}", [])
+                return
+
+        tasks: list[tuple[Path, Path]] = []
+        for f in files:
+            src = Path(_to_local(str(f)))
+            if not src.exists():
+                self.speedLog.emit(f"文件不存在, 跳过: {src}")
+                continue
+            base = Path(out_dir) if out_dir else src.parent
+            tasks.append((src, base / video_speed.default_output_name(src, speed, fps)))
+        if not tasks:
+            self.speedFinished.emit(False, "没有可转换的视频", [])
+            return
+
+        worker = SpeedWorker(
+            tasks, speed=speed, fps=fps,
+            keep_original=bool(opts.get("keepOriginal", True)),
+        )
+        worker.log.connect(self.speedLog)
+        worker.fileState.connect(self.speedFileState)
+        worker.fileProgress.connect(self.speedFileProgress)
+        worker.overall.connect(self.speedOverall)
+        worker.done.connect(self._on_speed_done)
+        self._speed_worker = worker
+
+        self.speedLog.emit(
+            f"开始批量转换: {len(tasks)} 个视频, {speed:.6g} 倍速 -> {fps}fps")
+        worker.start()
+
+    @Slot()
+    def cancelSpeedConvert(self) -> None:
+        if self._speed_worker is not None and self._speed_worker.isRunning():
+            self._speed_worker.cancel()
+            self.speedLog.emit("正在取消…")
+
+    def _on_speed_done(self, ok: bool, message: str, outputs: list) -> None:
+        worker = self._speed_worker
+        if worker is not None and not worker.isRunning():
+            worker.deleteLater()
+        self.speedFinished.emit(ok, message, outputs)
