@@ -3,15 +3,60 @@ import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
 
-// 视频倍速批量转换页: 文件列表 / 参数 / 进度 / 日志
+// 视频倍速批量转换页: 文件列表(支持拖放) / 参数 / 进度 / 日志
 Page {
     id: page
+    objectName: "speedPage"
 
     property bool running: false
     property string lastOutDir: ""
+    readonly property int fileCount: fileModel.count
+
+    // 常见视频封装格式, 拖放/添加时按扩展名粗筛; 不在表内的靠日志提示
+    readonly property var videoExts: [
+        "mp4", "mov", "mkv", "avi", "webm", "m4v", "ts", "mts", "m2ts",
+        "mpg", "mpeg", "3gp", "flv", "wmv", "vob", "rmvb", "insv", "lrv"
+    ]
 
     function log(line) {
         logArea.append("[" + new Date().toLocaleTimeString() + "] " + line)
+    }
+
+    // 批量添加本地路径, 返回新增数量; 重复/非视频文件跳过并写日志
+    function addPaths(paths) {
+        var added = 0
+        for (var i = 0; i < paths.length; i++) {
+            var p = paths[i]
+            if (!p)
+                continue
+            var dup = false
+            for (var j = 0; j < fileModel.count; j++) {
+                if (fileModel.get(j).path === p) { dup = true; break }
+            }
+            if (dup) {
+                log("重复, 跳过: " + p)
+                continue
+            }
+            var ext = p.split(".").pop().toLowerCase()
+            if (videoExts.indexOf(ext) < 0) {
+                log("非视频文件, 跳过: " + p)
+                continue
+            }
+            fileModel.append({path: p, name: p.split(/[\\/]/).pop(),
+                              state: "等待", pct: 0})
+            added++
+        }
+        return added
+    }
+
+    // FileDialog / 拖放进来的都是 file:/// URL 列表, 统一转本地路径
+    function addUrls(urls) {
+        var paths = []
+        for (var i = 0; i < urls.length; i++) {
+            var p = bridge.urlToPath(urls[i].toString())
+            paths.push(p ? p : urls[i].toString())
+        }
+        return addPaths(paths)
     }
 
     ListModel { id: fileModel }   // {path, name, state, pct}
@@ -20,17 +65,15 @@ Page {
         id: addDlg
         title: "选择视频"
         fileMode: FileDialog.OpenFiles
-        nameFilters: ["视频文件 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.MTS)", "所有文件 (*)"]
+        nameFilters: [
+            "视频文件 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.mts *.m2ts *.mpg *.mpeg *.3gp *.flv *.wmv *.vob *.rmvb *.insv *.lrv)",
+            "所有文件 (*)"
+        ]
         onAccepted: {
-            for (var i = 0; i < selectedFiles.length; i++) {
-                var p = bridge.urlToPath(selectedFiles[i].toString())
-                var dup = false
-                for (var j = 0; j < fileModel.count; j++) {
-                    if (fileModel.get(j).path === p) { dup = true; break }
-                }
-                if (!dup)
-                    fileModel.append({path: p, name: p.split(/[\\/]/).pop(),
-                                      state: "等待", pct: 0})
+            try {
+                page.addUrls(addDlg.selectedFiles)
+            } catch (e) {
+                page.log("添加视频失败: " + e)
             }
         }
     }
@@ -148,8 +191,37 @@ Page {
                         Label {
                             anchors.centerIn: parent
                             visible: fileModel.count === 0
-                            text: "点击「添加视频…」选择要转换的视频（可多选）"
+                            text: "点击「添加视频…」，或直接把视频文件拖到这里"
                             color: "#888888"
+                        }
+                    }
+
+                    // 拖放区: 覆盖整个列表, 只响应拖放不拦截鼠标
+                    DropArea {
+                        id: dropArea
+                        anchors.fill: parent
+                        enabled: !page.running
+
+                        onDropped: function(drop) {
+                            if (drop.hasUrls) {
+                                page.addUrls(drop.urls)
+                                drop.acceptProposedAction()
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: dropArea.containsDrag
+                            color: "#332e7d32"
+                            border.color: "#2e7d32"
+                            border.width: 2
+
+                            Label {
+                                anchors.centerIn: parent
+                                text: "松开以添加视频"
+                                color: "#2e7d32"
+                                font.pixelSize: 14
+                            }
                         }
                     }
                 }
