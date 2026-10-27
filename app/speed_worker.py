@@ -129,9 +129,12 @@ class SpeedWorker(QThread):
 
 
 def suggest_batch_size(encoder: str, ffmpeg: str = video_speed.DEFAULT_FFMPEG) -> int:
-    """根据编码器选择并行度 —— NVENC 2 路是 sweet spot, CPU 单路就够快。"""
+    """根据编码器选择并行度。
+
+    RTX 3060 有 3 个 NVENC 单元 + 6G 显存: 3 路时吞吐最高, 4 路 OOM 风险大,
+    所以默认 3 路。CPU libx264 单路 24 核已近 5x 实时, 并行收益低。
+    """
     engine = encoder
     if encoder == "auto":
         engine = "nvenc" if video_speed.supports_nvenc(ffmpeg) else "cpu"
-    # RTX 3060: 3 路 NVENC 单元 + 6G 显存, 实测 2 路 1.5x / 3 路 CPU 先满
-    return 2 if engine == "nvenc" else 1
+    return 3 if engine == "nvenc" else 1

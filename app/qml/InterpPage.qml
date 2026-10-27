@@ -274,9 +274,16 @@ Page {
                 Label { text: "引擎" }
                 ComboBox {
                     id: engineCombo
-                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                 }
+                Label { text: "并行" }
+                ComboBox {
+                    id: batchCombo
+                    Layout.preferredWidth: 130
+                    model: ["自动", "1 路", "2 路", "3 路", "4 路"]
+                    currentIndex: 0
+                }
+
                 CheckBox {
                     id: keepChk
                     text: "保留原视频"
@@ -330,6 +337,7 @@ Page {
                         bridge.startInterp(files, ({
                             fps: fpsCombo.currentText,
                             engine: page.engineValue(),
+                            batchSize: batchCombo.currentIndex,
                             keepOriginal: keepChk.checked,
                             outDir: outDirField.text
                         }))

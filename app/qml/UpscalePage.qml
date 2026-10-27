@@ -256,13 +256,19 @@ Page {
                     model: ["2 倍 (1080P→4K, 快)", "4 倍 (1080P→8K, 慢)"]
                     currentIndex: 0
                 }
+                Label { text: "并行" }
+                ComboBox {
+                    id: batchCombo
+                    Layout.preferredWidth: 130
+                    model: ["自动", "1 路", "2 路", "3 路", "4 路"]
+                    currentIndex: 0
+                }
                 CheckBox {
                     id: keepChk
                     Layout.columnSpan: 2
                     text: "保留原视频"
                     checked: true
                 }
-                Item { Layout.columnSpan: 2; Layout.fillWidth: true }
 
                 Label { text: "输出目录" }
                 TextField {
@@ -310,6 +316,7 @@ Page {
                         pctLabel.text = "0%"
                         bridge.startUpscale(files, ({
                             scale: scaleCombo.currentIndex === 0 ? 2 : 4,
+                            batchSize: batchCombo.currentIndex,
                             keepOriginal: keepChk.checked,
                             outDir: outDirField.text
                         }))

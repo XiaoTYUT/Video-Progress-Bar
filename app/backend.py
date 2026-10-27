@@ -23,10 +23,10 @@ import video_bar  # noqa: E402
 import video_interp  # noqa: E402
 import video_speed  # noqa: E402
 import video_upscale  # noqa: E402
-from interp_worker import InterpWorker  # noqa: E402
+from interp_worker import InterpWorker, suggest_batch_size as interp_batch  # noqa: E402
 from render_worker import RenderWorker  # noqa: E402
 from speed_worker import SpeedWorker, suggest_batch_size  # noqa: E402
-from upscale_worker import UpscaleWorker  # noqa: E402
+from upscale_worker import UpscaleWorker, suggest_batch_size as upscale_batch  # noqa: E402
 
 EXAMPLE_SEGMENTS = ROOT / "examples" / "segments.txt"
 DEFAULT_MASCOT = ROOT / "donkey_hiker_16-57.gif"
@@ -379,6 +379,7 @@ class Bridge(QObject):
 
         worker = InterpWorker(
             tasks, target_fps=fps, engine=engine,
+            batch_size=int(opts.get("batchSize", 0)) or interp_batch(engine),
             keep_original=bool(opts.get("keepOriginal", True)),
         )
         worker.log.connect(self.interpLog)
@@ -389,7 +390,8 @@ class Bridge(QObject):
         self._interp_worker = worker
 
         self.interpLog.emit(
-            f"开始批量插帧: {len(tasks)} 个视频 -> {fps:g}fps (引擎: {engine})")
+            f"开始批量插帧: {len(tasks)} 个视频 -> {fps:g}fps "
+            f"(引擎: {engine}, 并行: {worker._batch})")
         worker.start()
 
     @Slot()
@@ -449,6 +451,7 @@ class Bridge(QObject):
 
         worker = UpscaleWorker(
             tasks, scale=scale,
+            batch_size=int(opts.get("batchSize", 0)) or upscale_batch(),
             keep_original=bool(opts.get("keepOriginal", True)),
         )
         worker.log.connect(self.upscaleLog)
@@ -459,7 +462,8 @@ class Bridge(QObject):
         self._upscale_worker = worker
 
         self.upscaleLog.emit(
-            f"开始批量超分: {len(tasks)} 个视频, {scale} 倍放大")
+            f"开始批量超分: {len(tasks)} 个视频, {scale} 倍放大 "
+            f"(并行: {worker._batch})")
         worker.start()
 
     @Slot()
