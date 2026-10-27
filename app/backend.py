@@ -25,7 +25,7 @@ import video_speed  # noqa: E402
 import video_upscale  # noqa: E402
 from interp_worker import InterpWorker  # noqa: E402
 from render_worker import RenderWorker  # noqa: E402
-from speed_worker import SpeedWorker  # noqa: E402
+from speed_worker import SpeedWorker, suggest_batch_size  # noqa: E402
 from upscale_worker import UpscaleWorker  # noqa: E402
 
 EXAMPLE_SEGMENTS = ROOT / "examples" / "segments.txt"
@@ -297,6 +297,7 @@ class Bridge(QObject):
 
         worker = SpeedWorker(
             tasks, speed=speed, fps=fps, encoder=encoder,
+            batch_size=int(opts.get("batchSize", 0)) or suggest_batch_size(encoder),
             keep_original=bool(opts.get("keepOriginal", True)),
         )
         worker.log.connect(self.speedLog)
@@ -308,7 +309,7 @@ class Bridge(QObject):
 
         self.speedLog.emit(
             f"开始批量转换: {len(tasks)} 个视频, {speed:.6g} 倍速 -> {fps}fps "
-            f"(编码器: {encoder})")
+            f"(编码器: {encoder}, 并行: {worker._batch})")
         worker.start()
 
     @Slot()

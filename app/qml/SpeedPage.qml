@@ -265,6 +265,13 @@ Page {
                     })()
                     currentIndex: 0
                 }
+                Label { text: "并行" }
+                ComboBox {
+                    id: batchCombo
+                    Layout.preferredWidth: 130
+                    model: ["自动", "1 路", "2 路", "3 路", "4 路"]
+                    currentIndex: 0
+                }
 
                 CheckBox {
                     id: keepChk
@@ -310,10 +317,13 @@ Page {
                         // ComboBox 索引 → encoder 值: 0=auto, 1=gpu, 2=cpu (无 GPU 时只有 2 项)
                         var encMap = bridge.speedEncoderAvailable()
                             ? ["auto", "gpu", "cpu"] : ["auto", "cpu"]
+                        // batchCombo: 0=auto, 1-4 = 1-4 路
+                        var batch = batchCombo.currentIndex
                         bridge.startSpeedConvert(files, ({
                             speed: speedField.text,
                             fps: fpsSpin.value,
                             encoder: encMap[encCombo.currentIndex] || "auto",
+                            batchSize: batch,
                             keepOriginal: keepChk.checked,
                             outDir: outDirField.text
                         }))
