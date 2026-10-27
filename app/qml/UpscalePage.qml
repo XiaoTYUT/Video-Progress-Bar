@@ -259,7 +259,7 @@ Page {
                 Label { text: "并行" }
                 ComboBox {
                     id: batchCombo
-                    Layout.preferredWidth: 130
+                    Layout.preferredWidth: 110
                     model: ["自动", "1 路", "2 路", "3 路", "4 路"]
                     currentIndex: 0
                 }
@@ -268,6 +268,26 @@ Page {
                     Layout.columnSpan: 2
                     text: "保留原视频"
                     checked: true
+                }
+
+                Label { text: "GPU 分片" }
+                ComboBox {
+                    id: sliceCombo
+                    Layout.preferredWidth: 160
+                    model: ["自动 (推荐)", "1 片", "2 片", "3 片", "4 片"]
+                    currentIndex: 0
+                }
+                Label { text: "开始时间" }
+                TextField {
+                    id: startField
+                    Layout.preferredWidth: 110
+                    placeholderText: "如 1:30"
+                }
+                Label { text: "结束时间" }
+                TextField {
+                    id: endField
+                    Layout.preferredWidth: 110
+                    placeholderText: "留空=到尾"
                 }
 
                 Label { text: "输出目录" }
@@ -285,8 +305,9 @@ Page {
                     wrapMode: Text.Wrap
                     font.pixelSize: 12
                     color: "#888888"
-                    text: "AI 逐帧放大, 速度约为实时播放的 1/5 ~ 1/20 (取决于显卡与倍数), " +
-                          "长视频请耐心等待; 2 倍用视频向模型, 4 倍用真实场景模型"
+                    text: "AI 逐帧放大, 长视频请耐心等待; GPU 分片 = 单视频内并行实例数, " +
+                          "片数多 GPU 占用高但吃显存; 时间支持 90 / 1:30 / 0:01:30 写法, " +
+                          "只处理指定区间可大幅缩短试片时间"
                 }
             }
         }
@@ -317,6 +338,9 @@ Page {
                         bridge.startUpscale(files, ({
                             scale: scaleCombo.currentIndex === 0 ? 2 : 4,
                             batchSize: batchCombo.currentIndex,
+                            gpuSlices: sliceCombo.currentIndex,
+                            start: startField.text,
+                            end: endField.text,
                             keepOriginal: keepChk.checked,
                             outDir: outDirField.text
                         }))

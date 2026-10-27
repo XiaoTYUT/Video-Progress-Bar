@@ -39,6 +39,26 @@ def _to_local(path_or_url: str) -> str:
     return path_or_url
 
 
+def _parse_time_range(opts: dict) -> tuple[float | None, float | None]:
+    """从 opts 解析 start/end(秒); 空/非法按 None (从头/到尾)。返回 (start, end)。"""
+    def _num(key: str) -> float | None:
+        raw = str(opts.get(key, "") or "").strip()
+        if not raw:
+            return None
+        # 支持 "90" / "1:30" / "00:01:30" 三种写法
+        try:
+            if ":" in raw:
+                parts = [float(p) for p in raw.split(":")]
+                sec = 0.0
+                for p in parts:
+                    sec = sec * 60 + p
+                return sec
+            return float(raw)
+        except ValueError:
+            return None
+    return _num("start"), _num("end")
+
+
 class Bridge(QObject):
     """暴露给 QML 的单一入口对象。"""
 
@@ -350,6 +370,11 @@ class Bridge(QObject):
         if engine not in ("auto", "rife", "minterpolate"):
             engine = "auto"
 
+        t_start, t_end = _parse_time_range(opts)
+        if t_start is not None and t_end is not None and t_end <= t_start:
+            self.interpFinished.emit(False, "结束时间需大于开始时间", [])
+            return
+
         out_dir = str(opts.get("outDir") or "").strip()
         if out_dir:
             try:
@@ -379,6 +404,7 @@ class Bridge(QObject):
 
         worker = InterpWorker(
             tasks, target_fps=fps, engine=engine,
+            start=t_start, end=t_end,
             batch_size=int(opts.get("batchSize", 0)) or interp_batch(engine),
             keep_original=bool(opts.get("keepOriginal", True)),
         )
@@ -428,6 +454,11 @@ class Bridge(QObject):
             self.upscaleFinished.emit(False, "放大倍数只支持 2 或 4", [])
             return
 
+        t_start, t_end = _parse_time_range(opts)
+        if t_start is not None and t_end is not None and t_end <= t_start:
+            self.upscaleFinished.emit(False, "结束时间需大于开始时间", [])
+            return
+
         out_dir = str(opts.get("outDir") or "").strip()
         if out_dir:
             try:
@@ -452,6 +483,8 @@ class Bridge(QObject):
         worker = UpscaleWorker(
             tasks, scale=scale,
             batch_size=int(opts.get("batchSize", 0)) or upscale_batch(),
+            start=t_start, end=t_end,
+            gpu_slices=int(opts.get("gpuSlices", 0)),
             keep_original=bool(opts.get("keepOriginal", True)),
         )
         worker.log.connect(self.upscaleLog)

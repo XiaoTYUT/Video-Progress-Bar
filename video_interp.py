@@ -189,6 +189,7 @@ def _run_ffmpeg_progress(cmd: list[str], total_sec: float, base: int,
 
 def _interpolate_rife(src: Path, dst: Path, *, src_fps: float,
                       target_fps: float, duration: float, has_audio: bool,
+                      seek: list[str],
                       ffmpeg: str, progress_cb, cancel_cb) -> None:
     exe = find_rife_exe()
     if exe is None:
@@ -204,10 +205,10 @@ def _interpolate_rife(src: Path, dst: Path, *, src_fps: float,
     in_dir.mkdir()
     out_dir.mkdir()
     try:
-        # 1) 拆帧: 强制按源帧率 CFR, jpg q2 高质量
+        # 1) 拆帧: 强制按源帧率 CFR, jpg q2 高质量; seek 放 -i 前快速定位
         _run_ffmpeg_progress(
             [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
-             "-i", str(src), "-vf", f"fps={src_fps:.6g}",
+             *seek, "-i", str(src), "-vf", f"fps={src_fps:.6g}",
              "-q:v", "2", str(in_dir / "%08d.jpg")],
             duration, 0, W_EXTRACT, progress_cb, cancel_cb, "拆帧")
         n_in = len(list(in_dir.glob("*.jpg")))
@@ -247,10 +248,10 @@ def _interpolate_rife(src: Path, dst: Path, *, src_fps: float,
         if len(list(out_dir.glob("*.jpg"))) < n_out_expected * 0.95:
             raise InterpError("RIFE 输出帧数异常, 可能显卡内存不足")
 
-        # 3) 合成回视频, 音轨直接从原视频取
+        # 3) 合成回视频, 音轨从原视频同一区间取
         cmd = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
                "-framerate", f"{target_fps:.6g}",
-               "-i", str(out_dir / "%08d.jpg"), "-i", str(src),
+               "-i", str(out_dir / "%08d.jpg"), *seek, "-i", str(src),
                "-map", "0:v:0", "-c:v", "libx264", "-preset", "fast",
                "-crf", "18", "-pix_fmt", "yuv420p"]
         if has_audio:
@@ -264,11 +265,12 @@ def _interpolate_rife(src: Path, dst: Path, *, src_fps: float,
 
 def _interpolate_minterpolate(src: Path, dst: Path, *, target_fps: float,
                               duration: float, has_audio: bool,
+                              seek: list[str],
                               ffmpeg: str, progress_cb, cancel_cb) -> None:
     vf = (f"minterpolate=fps={target_fps:.6g}:mi_mode=mci:"
           f"mc_mode=aobmc:me_mode=bidir:vsbmc=1")
     cmd = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
-           "-i", str(src), "-vf", vf,
+           *seek, "-i", str(src), "-vf", vf,
            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
            "-pix_fmt", "yuv420p"]
     if has_audio:
@@ -279,12 +281,14 @@ def _interpolate_minterpolate(src: Path, dst: Path, *, target_fps: float,
 
 def interpolate_video(src: str | Path, dst: str | Path, *,
                       target_fps: float = 60, engine: str = "auto",
+                      start: float | None = None, end: float | None = None,
                       ffmpeg: str = DEFAULT_FFMPEG,
                       ffprobe: str = DEFAULT_FFPROBE,
                       progress_cb=None, cancel_cb=None) -> str:
     """把 src 插帧到 target_fps 输出到 dst (MP4/H.264+AAC)。
 
     engine: "auto" | "rife" | "minterpolate"
+    start/end: 只处理 [start, end) 秒区间, None 表示从头/到尾
     返回实际使用的引擎名 ("rife" / "minterpolate")。
 
     progress_cb(pct: int): 0-100 进度回调
@@ -292,18 +296,27 @@ def interpolate_video(src: str | Path, dst: str | Path, *,
     """
     src, dst = Path(src), Path(dst)
     src_fps = probe_fps(src, ffprobe)
-    duration, has_audio = probe_video(src, ffprobe)
+    total_dur, has_audio, _ = probe_video(src, ffprobe)
     actual = pick_engine(src_fps, target_fps, engine)
+
+    # 时间段裁剪: 计算实际处理区间, 超界自动收敛
+    ss = max(0.0, start or 0.0)
+    ee = total_dur if end is None or end <= 0 else min(float(end), total_dur)
+    if ee <= ss:
+        raise InterpError(f"时间区间无效: start={ss:g}s end={ee:g}s (视频总长 {total_dur:g}s)")
+    duration = ee - ss
+    seek = ["-ss", f"{ss:.3f}", "-t", f"{duration:.3f}"] if ss > 0 or ee < total_dur else []
 
     if actual == "rife":
         _interpolate_rife(src, dst, src_fps=src_fps, target_fps=target_fps,
-                          duration=duration, has_audio=has_audio,
+                          duration=duration, has_audio=has_audio, seek=seek,
                           ffmpeg=ffmpeg, progress_cb=progress_cb,
                           cancel_cb=cancel_cb)
     else:
         _interpolate_minterpolate(src, dst, target_fps=target_fps,
                                   duration=duration, has_audio=has_audio,
-                                  ffmpeg=ffmpeg, progress_cb=progress_cb,
+                                  seek=seek, ffmpeg=ffmpeg,
+                                  progress_cb=progress_cb,
                                   cancel_cb=cancel_cb)
     if progress_cb is not None:
         progress_cb(100)

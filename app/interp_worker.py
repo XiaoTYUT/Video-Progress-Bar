@@ -34,11 +34,13 @@ class InterpWorker(QThread):
 
     def __init__(self, tasks: list[tuple[Path, Path]], *,
                  target_fps: float = 60, engine: str = "auto",
+                 start: float | None = None, end: float | None = None,
                  batch_size: int = 1, keep_original: bool = True,
                  parent=None) -> None:
         super().__init__(parent)
         self._tasks = tasks            # [(源文件, 输出文件)]
         self._fps, self._engine = target_fps, engine
+        self._start, self._end = start, end
         self._batch = max(1, min(batch_size, len(tasks)))
         self._keep = keep_original
         self._cancelled = False
@@ -57,6 +59,7 @@ class InterpWorker(QThread):
 
         engine = video_interp.interpolate_video(
             src, dst, target_fps=self._fps, engine=self._engine,
+            start=self._start, end=self._end,
             progress_cb=on_pct, cancel_cb=lambda: self._cancelled)
         return i, engine
 

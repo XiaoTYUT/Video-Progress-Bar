@@ -284,8 +284,21 @@ Page {
                     currentIndex: 0
                 }
 
+                Label { text: "开始时间" }
+                TextField {
+                    id: startField
+                    Layout.preferredWidth: 100
+                    placeholderText: "如 1:30"
+                }
+                Label { text: "结束时间" }
+                TextField {
+                    id: endField
+                    Layout.preferredWidth: 100
+                    placeholderText: "留空=到尾"
+                }
                 CheckBox {
                     id: keepChk
+                    Layout.columnSpan: 2
                     text: "保留原视频"
                     checked: true
                 }
@@ -306,7 +319,8 @@ Page {
                     font.pixelSize: 12
                     color: "#888888"
                     text: "RIFE 是 AI 光流插帧, 效果好速度快, 但需要源帧率×2/×4 倍率; " +
-                          "其他倍率自动改用 ffmpeg 运动补偿 (较慢)"
+                          "其他倍率自动改用 ffmpeg 运动补偿 (较慢); " +
+                          "时间支持 90 / 1:30 / 0:01:30 写法, 只处理指定区间可先试片"
                 }
             }
         }
@@ -338,6 +352,8 @@ Page {
                             fps: fpsCombo.currentText,
                             engine: page.engineValue(),
                             batchSize: batchCombo.currentIndex,
+                            start: startField.text,
+                            end: endField.text,
                             keepOriginal: keepChk.checked,
                             outDir: outDirField.text
                         }))

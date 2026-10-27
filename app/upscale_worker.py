@@ -34,11 +34,15 @@ class UpscaleWorker(QThread):
 
     def __init__(self, tasks: list[tuple[Path, Path]], *,
                  scale: int = 2, batch_size: int = 1,
+                 start: float | None = None, end: float | None = None,
+                 gpu_slices: int = 0,
                  keep_original: bool = True, parent=None) -> None:
         super().__init__(parent)
         self._tasks = tasks            # [(源文件, 输出文件)]
         self._scale = scale
         self._batch = max(1, min(batch_size, len(tasks)))
+        self._start, self._end = start, end
+        self._slices = gpu_slices
         self._keep = keep_original
         self._cancelled = False
 
@@ -56,6 +60,7 @@ class UpscaleWorker(QThread):
 
         video_upscale.upscale_video(
             src, dst, scale=self._scale,
+            start=self._start, end=self._end, gpu_slices=self._slices,
             progress_cb=on_pct, cancel_cb=lambda: self._cancelled)
         return i
 
