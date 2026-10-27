@@ -338,7 +338,10 @@ Page {
                 Button {
                     text: "取消"
                     enabled: page.running
-                    onClicked: bridge.cancelInterp()
+                    onClicked: {
+                        console.log("[InterpPage] cancel clicked, calling bridge.cancelInterp()")
+                        bridge.cancelInterp()
+                    }
                 }
                 ProgressBar {
                     id: overallBar

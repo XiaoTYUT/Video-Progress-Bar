@@ -349,7 +349,10 @@ Page {
                     Button {
                         text: "取消"
                         enabled: page.rendering
-                        onClicked: bridge.cancelRender()
+                        onClicked: {
+                            console.log("[ProgressBarPage] cancel clicked, calling bridge.cancelRender()")
+                            bridge.cancelRender()
+                        }
                     }
                     ProgressBar {
                         id: renderBar

@@ -124,20 +124,52 @@ def pick_engine(src_fps: float, target_fps: float, engine: str) -> str:
 def _run_ffmpeg_progress(cmd: list[str], total_sec: float, base: int,
                          weight: int, progress_cb, cancel_cb,
                          log_suffix: str) -> None:
-    """跑一条 ffmpeg 命令并按 out_time 回报进度 (base..base+weight)。"""
+    """跑一条 ffmpeg 命令并按 out_time 回报进度 (base..base+weight)。
+
+    关键: 把 stdout 读取放到后台线程, 主线程只检查 cancel_cb 并消费
+    已读到的行。Windows 上管道缓冲让 ``for line in proc.stdout`` 或
+    阻塞 ``readline()`` 都会在 ffmpeg 长时间不吐新 progress 行时卡死,
+    用户点取消迟迟不生效。
+    """
+    import queue as _queue
+
     log = tempfile.NamedTemporaryFile(mode="wb", suffix=".log",
                                       delete=False, prefix="ffmpeg_interp_")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log,
-                            text=True, encoding="utf-8", errors="replace")
+                            text=True, encoding="utf-8", errors="replace",
+                            bufsize=1)     # 行缓冲降低延迟
     assert proc.stdout is not None
+    lines: _queue.Queue[str] = _queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for ln in proc.stdout:
+                lines.put(ln)
+        except Exception:
+            pass
+        lines.put("__EOF__")
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+
     last = -1
-    for line in proc.stdout:
+    eof = False
+    while not eof or proc.poll() is None:
         if cancel_cb is not None and cancel_cb():
             proc.kill()
             proc.wait()
             log.close()
             raise RuntimeError("已取消")
+        try:
+            line = lines.get(timeout=0.25)
+        except _queue.Empty:
+            continue                       # 没有新行, 回去再检查 cancel
+        if line == "__EOF__":
+            eof = True
+            continue
         line = line.strip()
+        if not line:
+            continue
         if line.startswith("out_time_us=") and total_sec > 0:
             try:
                 us = int(line.split("=", 1)[1])
@@ -148,10 +180,11 @@ def _run_ffmpeg_progress(cmd: list[str], total_sec: float, base: int,
                 last = pct
                 if progress_cb is not None:
                     progress_cb(pct)
-    code = proc.wait()
+
+    proc.wait()
     log.close()
-    if code != 0:
-        raise InterpError(f"ffmpeg {log_suffix} 失败(退出码 {code}), 日志: {log.name}")
+    if proc.returncode != 0:
+        raise InterpError(f"ffmpeg {log_suffix} 失败(退出码 {proc.returncode}), 日志: {log.name}")
 
 
 def _interpolate_rife(src: Path, dst: Path, *, src_fps: float,

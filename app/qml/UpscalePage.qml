@@ -318,7 +318,10 @@ Page {
                 Button {
                     text: "取消"
                     enabled: page.running
-                    onClicked: bridge.cancelUpscale()
+                    onClicked: {
+                        console.log("[UpscalePage] cancel clicked, calling bridge.cancelUpscale()")
+                        bridge.cancelUpscale()
+                    }
                 }
                 ProgressBar {
                     id: overallBar

@@ -304,7 +304,10 @@ Page {
                 Button {
                     text: "取消"
                     enabled: page.running
-                    onClicked: bridge.cancelSpeedConvert()
+                    onClicked: {
+                        console.log("[SpeedPage] cancel clicked, calling bridge.cancelSpeedConvert()")
+                        bridge.cancelSpeedConvert()
+                    }
                 }
                 ProgressBar {
                     id: overallBar

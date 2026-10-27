@@ -87,19 +87,44 @@ def convert_video(src: str | Path, dst: str | Path, *,
         cmd += ["-af", _atempo_chain(speed), "-c:a", "aac", "-b:a", "192k"]
     cmd += ["-movflags", "+faststart", str(dst)]
 
+    import queue as _queue
     log = tempfile.NamedTemporaryFile(mode="wb", suffix=".log",
                                       delete=False, prefix="ffmpeg_speed_")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log,
-                            text=True, encoding="utf-8", errors="replace")
+                            text=True, encoding="utf-8", errors="replace",
+                            bufsize=1)
     assert proc.stdout is not None
     last_pct = -1
-    for line in proc.stdout:
+    lines: _queue.Queue[str] = _queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for ln in proc.stdout:
+                lines.put(ln)
+        except Exception:
+            pass
+        lines.put("__EOF__")
+
+    import threading
+    threading.Thread(target=_reader, daemon=True).start()
+
+    eof = False
+    while not eof or proc.poll() is None:
         if cancel_cb is not None and cancel_cb():
             proc.kill()
             proc.wait()
             log.close()
             raise RuntimeError("已取消")
+        try:
+            line = lines.get(timeout=0.25)
+        except _queue.Empty:
+            continue
+        if line == "__EOF__":
+            eof = True
+            continue
         line = line.strip()
+        if not line:
+            continue
         if line.startswith("out_time_us=") and out_duration > 0:
             try:
                 us = int(line.split("=", 1)[1])
@@ -110,9 +135,9 @@ def convert_video(src: str | Path, dst: str | Path, *,
                 last_pct = pct
                 if progress_cb is not None:
                     progress_cb(pct)
-    code = proc.wait()
+    proc.wait()
     log.close()
-    if code != 0:
-        raise RuntimeError(f"ffmpeg 编码失败(退出码 {code}), 日志: {log.name}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg 编码失败(退出码 {proc.returncode}), 日志: {log.name}")
     if progress_cb is not None:
         progress_cb(100)
