@@ -123,8 +123,11 @@ def convert_video(src: str | Path, dst: str | Path, *,
     vf = f"setpts=PTS/{speed:.6g},fps={fps}"
     if engine == "nvenc":
         # NVENC 白名单参数: preset p1-p7, cq 质量模式, b:v=0 让 cq 决定码率
+        # pix_fmt yuv420p 强制 8-bit 输出 —— DJI / iPhone Main 10 档 HEVC 源
+        # (yuv420p10le) 直接喂给 h264_nvenc 会报 "10 bit encode not supported"
         cmd += ["-vf", vf,
-                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0"]
+                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0",
+                "-pix_fmt", "yuv420p"]
     else:
         cmd += ["-vf", vf,
                 "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
