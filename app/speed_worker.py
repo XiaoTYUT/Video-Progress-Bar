@@ -28,11 +28,11 @@ class SpeedWorker(QThread):
     done = Signal(bool, str, list)
 
     def __init__(self, tasks: list[tuple[Path, Path]], *,
-                 speed: float = 2.0, fps: int = 60,
+                 speed: float = 2.0, fps: int = 60, encoder: str = "auto",
                  keep_original: bool = True, parent=None) -> None:
         super().__init__(parent)
         self._tasks = tasks            # [(源文件, 输出文件)]
-        self._speed, self._fps = speed, fps
+        self._speed, self._fps, self._encoder = speed, fps, encoder
         self._keep = keep_original
         self._cancelled = False
 
@@ -55,9 +55,11 @@ class SpeedWorker(QThread):
                 self.overall.emit(int((i + pct / 100) / n * 100))
 
             try:
-                video_speed.convert_video(
+                engine = video_speed.convert_video(
                     src, dst, speed=self._speed, fps=self._fps,
+                    encoder=self._encoder,
                     progress_cb=on_pct, cancel_cb=lambda: self._cancelled)
+                self.log.emit(f"  引擎: {engine}")
             except Exception as exc:
                 msg = str(exc)
                 try:

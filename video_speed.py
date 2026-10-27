@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """视频倍速转换核心: 1 倍速 30fps -> 2 倍速 60fps。
 
-原理: ``setpts=PTS/speed`` 只改时间戳不丢帧, 30fps 的全部原始帧
-在 2 倍速下自然形成 60fps 输出; 再用 ``fps=60`` 锁定恒定帧率。
-音频用 atempo 链同步加速; 无音轨的视频自动跳过音频处理。
+GPU 路径: h264_nvenc NVENC 硬件编码 + 条件 cuvid 硬解, 比 libx264 快 3-5 倍。
+CPU 路径: libx264 preset fast 兜底, 兼容性最好。
+encoder="auto" 时优先 GPU, ffmpeg 无 NVENC 自动回退 CPU。
+
+音频 atempo 链同步加速; 无音轨的视频自动跳过音频处理。
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,13 +20,37 @@ from pathlib import Path
 DEFAULT_FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 DEFAULT_FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
+# cuvid 硬解支持的视频编码类型 (ffmpeg 里都有 {name}_cuvid 解码器)
+CUVID_CODECS = {"h264", "hevc", "av1", "vp9"}
+
 
 class ProbeError(RuntimeError):
     """ffprobe 探测失败或文件不含视频流。"""
 
 
-def probe_video(path: str | Path, ffprobe: str = DEFAULT_FFPROBE) -> tuple[float, bool]:
-    """返回 (时长秒, 是否有音轨)。无有效时长时返回 0。"""
+_nvenc_cache: bool | None = None
+
+
+def supports_nvenc(ffmpeg: str = DEFAULT_FFMPEG) -> bool:
+    """缓存探测当前 ffmpeg 是否支持 h264_nvenc 编码器。"""
+    global _nvenc_cache
+    if _nvenc_cache is not None:
+        return _nvenc_cache
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        # 编码器列表行形如: " V....D h264_nvenc           NVIDIA H.264 encoder"
+        # 行首可能有空格, 故用 \s* 宽松匹配
+        _nvenc_cache = bool(re.search(r"^\s*\S+\s+h264_nvenc\b", proc.stdout, re.MULTILINE))
+    except OSError:
+        _nvenc_cache = False
+    return _nvenc_cache
+
+
+def probe_video(path: str | Path, ffprobe: str = DEFAULT_FFPROBE) -> tuple[float, bool, str]:
+    """返回 (时长秒, 是否有音轨, 视频编码名)。"""
     cmd = [ffprobe, "-v", "error", "-print_format", "json",
            "-show_format", "-show_streams", str(path)]
     proc = subprocess.run(cmd, capture_output=True, text=True,
@@ -32,17 +59,15 @@ def probe_video(path: str | Path, ffprobe: str = DEFAULT_FFPROBE) -> tuple[float
         raise ProbeError(f"ffprobe 失败: {proc.stderr.strip()[:200]}")
     info = json.loads(proc.stdout)
     streams = info.get("streams", [])
-    if not any(s.get("codec_type") == "video" for s in streams):
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if v_stream is None:
         raise ProbeError("文件不含视频流")
+    v_codec = v_stream.get("codec_name", "")
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
     duration = float(info.get("format", {}).get("duration") or 0)
     if duration <= 0:
-        # 部分容器缺总时长, 退回视频流时长
-        for s in streams:
-            if s.get("codec_type") == "video" and s.get("duration"):
-                duration = float(s["duration"])
-                break
-    return duration, has_audio
+        duration = float(v_stream.get("duration") or 0)
+    return duration, has_audio, v_codec
 
 
 def _atempo_chain(speed: float) -> str:
@@ -50,43 +75,65 @@ def _atempo_chain(speed: float) -> str:
     parts: list[str] = []
     s = speed
     while s > 2.0:
-        parts.append("atempo=2.0")
-        s /= 2.0
+        parts.append("atempo=2.0"); s /= 2.0
     while s < 0.5:
-        parts.append("atempo=0.5")
-        s /= 0.5
+        parts.append("atempo=0.5"); s /= 0.5
     parts.append(f"atempo={s:.6g}")
     return ",".join(parts)
 
 
-def default_output_name(src: Path, speed: float, fps: int) -> str:
-    """输出文件名: 原名_2x60fps.mp4"""
-    return f"{src.stem}_{speed:.6g}x{fps}fps.mp4"
+def default_output_name(src: Path, speed: float, fps: int, engine: str) -> str:
+    tag = "nvenc" if engine == "nvenc" else "cpu"
+    return f"{src.stem}_{speed:.6g}x{fps}fps_{tag}.mp4"
+
+
+def pick_engine(src_codec: str, encoder: str, ffmpeg: str) -> str:
+    """encoder="auto" 时结合 GPU 能力与源 codec 决定实际引擎: nvenc / cpu。"""
+    if encoder == "gpu":
+        return "nvenc" if supports_nvenc(ffmpeg) else "cpu"
+    if encoder == "cpu":
+        return "cpu"
+    # auto
+    return "nvenc" if supports_nvenc(ffmpeg) else "cpu"
 
 
 def convert_video(src: str | Path, dst: str | Path, *,
-                  speed: float = 2.0, fps: int = 60,
-                  ffmpeg: str = DEFAULT_FFMPEG,
-                  ffprobe: str = DEFAULT_FFPROBE,
-                  progress_cb=None, cancel_cb=None) -> None:
-    """把 src 按 speed 倍速、fps 帧率重编码到 dst (MP4/H.264+AAC)。
+                  speed: float = 2.0, fps: int = 60, encoder: str = "auto",
+                  ffmpeg: str = DEFAULT_FFMPEG, ffprobe: str = DEFAULT_FFPROBE,
+                  progress_cb=None, cancel_cb=None) -> str:
+    """把 src 按 speed 倍速、fps 帧率重编码到 dst (MP4 + AAC)。
 
-    progress_cb(pct: int): 0-100 进度回调
-    cancel_cb() -> bool:   返回 True 时尽快终止并抛 RuntimeError("已取消")
+    encoder: "auto" | "gpu" | "cpu"   auto 时优先 NVENC, 无则 libx264 兜底
+    返回实际使用的引擎 ("nvenc" / "cpu")。
     """
     src, dst = Path(src), Path(dst)
-    duration, has_audio = probe_video(src, ffprobe)
+    duration, has_audio, src_codec = probe_video(src, ffprobe)
     out_duration = duration / speed if duration > 0 else 0.0
+    engine = pick_engine(src_codec, encoder, ffmpeg)
 
-    cmd = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1",
-           "-i", str(src),
-           "-vf", f"setpts=PTS/{speed:.6g},fps={fps}",
-           "-c:v", "libx264", "-preset", "fast", "-crf", "18",
-           "-pix_fmt", "yuv420p"]
+    # 构造 ffmpeg 命令 —— 两条路径共用滤镜/音频, 只差异在解码 + 编码
+    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]
+
+    # 硬解: cuvid 只支持 h264/hevc/av1/vp9, 不支持 PNG/ProRes 等
+    if engine == "nvenc" and src_codec in CUVID_CODECS:
+        cmd += ["-hwaccel", "cuda", "-c:v", f"{src_codec}_cuvid"]
+
+    cmd += ["-i", str(src)]
+
+    vf = f"setpts=PTS/{speed:.6g},fps={fps}"
+    if engine == "nvenc":
+        # NVENC 白名单参数: preset p1-p7, cq 质量模式, b:v=0 让 cq 决定码率
+        cmd += ["-vf", vf,
+                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0"]
+    else:
+        cmd += ["-vf", vf,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
+
     if has_audio:
         cmd += ["-af", _atempo_chain(speed), "-c:a", "aac", "-b:a", "192k"]
     cmd += ["-movflags", "+faststart", str(dst)]
 
+    # ---- 跑命令, 后台线程读 stdout + queue, 每 0.25s 轮询 cancel ----
     import queue as _queue
     log = tempfile.NamedTemporaryFile(mode="wb", suffix=".log",
                                       delete=False, prefix="ffmpeg_speed_")
@@ -111,17 +158,14 @@ def convert_video(src: str | Path, dst: str | Path, *,
     eof = False
     while not eof or proc.poll() is None:
         if cancel_cb is not None and cancel_cb():
-            proc.kill()
-            proc.wait()
-            log.close()
+            proc.kill(); proc.wait(); log.close()
             raise RuntimeError("已取消")
         try:
             line = lines.get(timeout=0.25)
         except _queue.Empty:
             continue
         if line == "__EOF__":
-            eof = True
-            continue
+            eof = True; continue
         line = line.strip()
         if not line:
             continue
@@ -141,3 +185,4 @@ def convert_video(src: str | Path, dst: str | Path, *,
         raise RuntimeError(f"ffmpeg 编码失败(退出码 {proc.returncode}), 日志: {log.name}")
     if progress_cb is not None:
         progress_cb(100)
+    return engine

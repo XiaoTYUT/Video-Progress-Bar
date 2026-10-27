@@ -252,9 +252,23 @@ Page {
                     from: 1; to: 240; value: 60
                     editable: true
                 }
+                Label { text: "编码器" }
+                ComboBox {
+                    id: encCombo
+                    Layout.fillWidth: true
+                    model: (function(){
+                        try {
+                            if (bridge.speedEncoderAvailable())
+                                return ["自动 (GPU优先)", "NVENC GPU 编码", "CPU libx264"]
+                        } catch (e) {}
+                        return ["自动 (CPU)", "CPU libx264"]
+                    })()
+                    currentIndex: 0
+                }
+
                 CheckBox {
                     id: keepChk
-                    Layout.columnSpan: 2
+                    Layout.columnSpan: 6
                     text: "保留原视频"
                     checked: true
                 }
@@ -293,9 +307,13 @@ Page {
                         page.running = true
                         overallBar.value = 0
                         pctLabel.text = "0%"
+                        // ComboBox 索引 → encoder 值: 0=auto, 1=gpu, 2=cpu (无 GPU 时只有 2 项)
+                        var encMap = bridge.speedEncoderAvailable()
+                            ? ["auto", "gpu", "cpu"] : ["auto", "cpu"]
                         bridge.startSpeedConvert(files, ({
                             speed: speedField.text,
                             fps: fpsSpin.value,
+                            encoder: encMap[encCombo.currentIndex] || "auto",
                             keepOriginal: keepChk.checked,
                             outDir: outDirField.text
                         }))

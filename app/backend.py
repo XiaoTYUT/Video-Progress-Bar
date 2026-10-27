@@ -244,6 +244,11 @@ class Bridge(QObject):
     # ------------------------------------------------------------------
     # 视频倍速批量转换
     # ------------------------------------------------------------------
+    @Slot(result=bool)
+    def speedEncoderAvailable(self) -> bool:
+        """GUI 用来提示 NVENC GPU 编码是否可用。"""
+        return video_speed.supports_nvenc()
+
     @Slot("QVariantList", "QVariantMap")
     def startSpeedConvert(self, files: list, opts: dict) -> None:
         if self._speed_worker is not None and self._speed_worker.isRunning():
@@ -258,6 +263,10 @@ class Bridge(QObject):
         if not 0.1 <= speed <= 20 or not 1 <= fps <= 240:
             self.speedFinished.emit(False, "倍速/帧率超出范围", [])
             return
+
+        encoder = str(opts.get("encoder", "auto"))
+        if encoder not in ("auto", "gpu", "cpu"):
+            encoder = "auto"
 
         out_dir = str(opts.get("outDir") or "").strip()
         if out_dir:
@@ -274,13 +283,20 @@ class Bridge(QObject):
                 self.speedLog.emit(f"文件不存在, 跳过: {src}")
                 continue
             base = Path(out_dir) if out_dir else src.parent
-            tasks.append((src, base / video_speed.default_output_name(src, speed, fps)))
+            # 文件名里的引擎标记按 auto → 探测结果写
+            try:
+                _, _, v_codec = video_speed.probe_video(src)
+                tag_engine = video_speed.pick_engine(v_codec, encoder, video_speed.DEFAULT_FFMPEG)
+            except Exception:
+                tag_engine = "nvenc" if encoder == "gpu" else "cpu"
+            tasks.append((src, base / video_speed.default_output_name(
+                src, speed, fps, tag_engine)))
         if not tasks:
             self.speedFinished.emit(False, "没有可转换的视频", [])
             return
 
         worker = SpeedWorker(
-            tasks, speed=speed, fps=fps,
+            tasks, speed=speed, fps=fps, encoder=encoder,
             keep_original=bool(opts.get("keepOriginal", True)),
         )
         worker.log.connect(self.speedLog)
@@ -291,7 +307,8 @@ class Bridge(QObject):
         self._speed_worker = worker
 
         self.speedLog.emit(
-            f"开始批量转换: {len(tasks)} 个视频, {speed:.6g} 倍速 -> {fps}fps")
+            f"开始批量转换: {len(tasks)} 个视频, {speed:.6g} 倍速 -> {fps}fps "
+            f"(编码器: {encoder})")
         worker.start()
 
     @Slot()
