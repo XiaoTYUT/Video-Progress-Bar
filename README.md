@@ -5,9 +5,9 @@
 当前已内置工具：
 
 - **视频进度条生成器** —— 根据章节时间段文件，一键生成**带章节标注的视频进度条**，同时输出白底 MP4 与透明 MOV
-- **视频倍速** —— 批量倍速转换（帧级无损，只改时间戳不丢帧），音视频同步
-- **视频插帧** —— 30fps 丝滑转 60fps：优先 RIFE AI 光流插帧（GPU），兜底 ffmpeg 运动补偿
-- **视频超分** —— Real-ESRGAN AI 放大，1080P → 4K（2 倍）或 8K（4 倍）
+- **视频倍速** —— 批量倍速转换（帧级无损，只改时间戳不丢帧），音视频同步；支持 NVENC GPU 硬编 + 多路并行
+- **视频插帧** —— 30fps 丝滑转 60fps：优先 RIFE AI 光流插帧（GPU），兜底 ffmpeg 运动补偿；支持多路并行与时间段裁剪
+- **视频超分** —— Real-ESRGAN AI 放大，1080P → 4K（2 倍）或 8K（4 倍）；支持帧级 GPU 分片并行与时间段裁剪
 
 进度条工具同时保留完整命令行（CLI）用法，方便脚本化与批量处理。
 
@@ -15,10 +15,16 @@
 
 ### 启动
 
-```bash
-pip install -r requirements.txt
-python app/main.py
+```powershell
+# 1) 安装依赖 (只需一次)
+C:\Users\xiao\miniconda3\envs\test_skill\python.exe -m pip install -r requirements.txt
+
+# 2) 启动桌面应用
+C:\Users\xiao\miniconda3\envs\test_skill\python.exe app\main.py
 ```
+
+> 也可先激活环境再运行：`conda activate test_skill` 后执行 `python app/main.py`。
+> 本机固定使用 miniconda `test_skill` 环境，**不要用系统 Python**。
 
 ### 功能
 
@@ -30,8 +36,11 @@ python app/main.py
   - **视频渲染**：后台线程渲染，实时进度百分比，可随时取消，日志滚动显示，完成后一键打开输出目录
 - 倍速 / 插帧 / 超分工具页（同一套交互范式）：
   - **批量队列**：多选添加或整体拖放视频文件，逐文件状态与进度条
-  - **参数区**：倍速与目标帧率 / 插帧目标帧率与引擎 / 超分放大倍数，输出目录可选
-  - **后台线程**串行处理，整体进度、随时取消、日志滚动，完成后一键打开输出目录
+  - **参数区**：倍速与编码器（自动 / NVENC GPU / CPU）/ 插帧目标帧率与引擎 / 超分放大倍数，输出目录可选
+  - **并行路数**：倍速默认 3 路（RTX 系列 3 个 NVENC 单元全用）、插帧 RIFE 与超分默认 2 路；下拉可手动 1~4 路
+  - **时间段裁剪**（插帧 / 超分）：填开始 / 结束时间只处理指定区间，支持 `90`、`1:30`、`0:01:30` 三种写法，留空即整片；长视频先试片再跑全片
+  - **GPU 分片**（超分）：单个视频内并行 N 个 Real-ESRGAN 实例，把逐帧串行的 I/O 等待填满，GPU 占用明显上升
+  - **后台线程并行处理**，整体进度、随时取消、日志滚动，完成后一键打开输出目录
 
 > 插帧与超分依赖外部 AI 二进制（体积大，未入库）：把 [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) 和 [realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN) 的 Windows 发行包解压到 `tools/` 目录即可，缺省时插帧自动回退 ffmpeg 运动补偿、超分提示不可用。
 
@@ -131,6 +140,28 @@ render_preview_frame(segments, "preview_a.png", at=10, transparent=True)  # 透�
 
 另支持 **透明 WebM**（VP9 + Alpha），体积小，适合网页播放或预览；剪映场景请用 MOV（剪映不支持 VP9 透明通道）。
 
+## GPU 加速与并行
+
+### 判定与降级
+
+- **硬件编码探测**：启动时用 `ffmpeg -encoders` 检测是否存在 `h264_nvenc`，没有则自动退回 CPU `libx264`，不会报错
+- **硬件解码**：源编码为 h264 / hevc / av1 / vp9 时走 `{codec}_cuvid` 硬解，其余（PNG / ProRes 等）仍走软解
+- **10-bit 源**：NVENC 只支持 8-bit，GPU 路径强制 `-pix_fmt yuv420p`，修复 DJI HEVC Main 10 素材秒崩
+
+NVENC 参数白名单（不要随意加参数）：`-preset p4 -cq 20 -b:v 0 -pix_fmt yuv420p`
+
+### 并行策略（RTX 3060 6G 实测）
+
+| 工具 | 引擎 | 默认并行 | 说明 |
+| --- | --- | --- | --- |
+| 倍速 | NVENC GPU | 3 路 | RTX 有 3 个 NVENC 单元，全用 |
+| 倍速 | CPU libx264 | 1 路 | 单路已接近实时 5 倍，多开反而互相抢核 |
+| 插帧 | RIFE (Vulkan) | 2 路 | 显存大户，6G 下的安全值 |
+| 插帧 | minterpolate (CPU) | 3 路 | 纯 CPU 滤镜 |
+| 超分 | Real-ESRGAN | 2 路 | 同上 |
+
+**为什么 GPU 占用上不去**：倍速瓶颈常在 CPU（cuVID 硬解 + `setpts`/`fps` 滤镜 + `atempo` 音频）；超分瓶颈在单实例逐帧串行。因此超分另提供 **GPU 分片**——把帧按序号硬链接分到 N 个子目录、并行 N 个实例，用实例 A 的计算填补实例 B 的 I/O 等待。
+
 ## 环境要求
 
 - Python 3.10+
@@ -139,13 +170,15 @@ render_preview_frame(segments, "preview_a.png", at=10, transparent=True)  # 透�
   - Windows 推荐 [gyan.dev full build](https://www.gyan.dev/ffmpeg/builds/)，安装后加入 PATH
   - 验证：`ffmpeg -version`
   - 也可在运行时用 `--ffmpeg` 参数指定 `ffmpeg.exe` 的完整路径
+- **可选 GPU 加速**：需要 ffmpeg 构建带 `--enable-nvenc --enable-cuvid --enable-cuda-llvm`（gyan.dev full build 满足），NVIDIA 驱动正常即可；无 GPU 时自动退回 CPU
+- **可选 AI 引擎**：RIFE / Real-ESRGAN 的 Vulkan 二进制放入 `tools/`，显卡建议 ≥4G 显存
 
 ## 安装
 
-```bash
+```powershell
 git clone https://github.com/XiaoTYUT/Video-Progress-Bar.git
 cd Video-Progress-Bar
-pip install -r requirements.txt
+C:\Users\xiao\miniconda3\envs\test_skill\python.exe -m pip install -r requirements.txt
 ```
 
 ## 项目结构
@@ -194,6 +227,15 @@ A：ProRes 4444 是帧内压缩的制作中间格式，体积本身远大于 H.2
 **Q：只想快速看一眼效果？**
 A：GUI 里点「生成预览」，或 CLI 用 `--preview`，生成一张 PNG 仅需一瞬间，确认满意后再渲染完整视频。
 
+**Q：GPU 利用率只有 50% 左右，是不是没生效？**
+A：先看日志里的「并行: N」。倍速的瓶颈常在 CPU（硬解 + 滤镜 + 音频），3 路已经是 RTX 的甜点位；超分可调大「GPU 分片」到 3~4，但注意显存。显存不足会报「输出帧数不足」，把分片降回 2 或 1。
+
+**Q：超分 / 插帧跑很久，能只处理一部分吗？**
+A：可以。填「开始时间 / 结束时间」，例如 `0:30` 到 `1:00` 只处理 30 秒，几分钟就能看到效果，满意后再清空跑全片。
+
+**Q：为什么 60fps 的素材在剪映里显示 30？**
+A：那是剪映项目的帧率。素材本身仍是 60fps；要让剪辑时间线保住丝滑感，需把项目帧率也设为 60，导出才选 60。
+
 ## Roadmap
 
 - [x] 图形界面（PySide6 / QML 桌面应用）
@@ -202,6 +244,9 @@ A：GUI 里点「生成预览」，或 CLI 用 `--preview`，生成一张 PNG �
 - [x] 视频倍速批量转换
 - [x] 视频插帧（RIFE AI / ffmpeg 运动补偿）
 - [x] 视频超分（Real-ESRGAN AI 放大）
+- [x] 倍速 NVENC GPU 加速（10-bit 源兼容）
+- [x] 批处理多路并行 / 超分帧级 GPU 分片
+- [x] 插帧 / 超分时间段裁剪
 - [ ] GUI 接入 MOV 多线程分块并行渲染
 - [ ] 颜色、条高、位置等样式参数化
 - [ ] 支持 JSON / CSV / SRT 等更多输入格式
