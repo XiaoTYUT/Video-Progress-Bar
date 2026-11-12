@@ -15,6 +15,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 DEFAULT_FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
@@ -70,6 +72,23 @@ def probe_video(path: str | Path, ffprobe: str = DEFAULT_FFPROBE) -> tuple[float
     return duration, has_audio, v_codec
 
 
+def probe_size(path: str | Path, ffprobe: str = DEFAULT_FFPROBE) -> tuple[int, int]:
+    """返回视频像素宽高 (width, height); 探测失败返回 (0, 0)。"""
+    cmd = [ffprobe, "-v", "error", "-select_streams", "v:0",
+           "-show_entries", "stream=width,height", "-print_format", "json",
+           str(path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return 0, 0
+    try:
+        info = json.loads(proc.stdout)
+        s = (info.get("streams") or [{}])[0]
+        return int(s.get("width") or 0), int(s.get("height") or 0)
+    except (ValueError, IndexError, TypeError):
+        return 0, 0
+
+
 def _atempo_chain(speed: float) -> str:
     """atempo 单实例取值范围有限, 超过 2 倍时拆成 2.0 连乘。"""
     parts: list[str] = []
@@ -100,7 +119,7 @@ def pick_engine(src_codec: str, encoder: str, ffmpeg: str) -> str:
 def convert_video(src: str | Path, dst: str | Path, *,
                   speed: float = 2.0, fps: int = 60, encoder: str = "auto",
                   ffmpeg: str = DEFAULT_FFMPEG, ffprobe: str = DEFAULT_FFPROBE,
-                  progress_cb=None, cancel_cb=None) -> str:
+                  progress_cb=None, cancel_cb=None, stall_timeout: float = 90.0) -> str:
     """把 src 按 speed 倍速、fps 帧率重编码到 dst (MP4 + AAC)。
 
     encoder: "auto" | "gpu" | "cpu"   auto 时优先 NVENC, 无则 libx264 兜底
@@ -155,18 +174,26 @@ def convert_video(src: str | Path, dst: str | Path, *,
             pass
         lines.put("__EOF__")
 
-    import threading
     threading.Thread(target=_reader, daemon=True).start()
 
     eof = False
+    last_activity = time.time()
     while not eof or proc.poll() is None:
         if cancel_cb is not None and cancel_cb():
             proc.kill(); proc.wait(); log.close()
             raise RuntimeError("已取消")
+        # 卡死看门狗: ffmpeg 每 ~0.5s 输出一次进度, 长时间无任何输出说明
+        # GPU 显存被打满 / 驱动卡死, 此时进程会 100% 占卡但零吞吐, 必须中止
+        if stall_timeout > 0 and time.time() - last_activity > stall_timeout:
+            proc.kill(); proc.wait(); log.close()
+            raise RuntimeError(
+                f"ffmpeg 已 {int(stall_timeout)} 秒无任何输出, 判定为卡死"
+                "(多为显存不足), 已中止; 请把并行路数降到 2 或 1 后重试")
         try:
             line = lines.get(timeout=0.25)
         except _queue.Empty:
             continue
+        last_activity = time.time()
         if line == "__EOF__":
             eof = True; continue
         line = line.strip()

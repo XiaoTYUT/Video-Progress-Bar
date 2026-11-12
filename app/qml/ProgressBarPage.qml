@@ -12,7 +12,14 @@ Page {
     property double totalDuration: 0
     property bool parseOk: false
     property bool rendering: false
+    property bool hasPreview: false
     property string lastOutDir: ""
+
+    // 编辑文本后自动刷新预览 (防抖 1.2s, 避免 ffmpeg 频繁调用)
+    function refreshPreview() {
+        if (!page.parseOk || page.rendering) return
+        previewTimer.restart()
+    }
 
     function log(line) {
         logArea.append("[" + new Date().toLocaleTimeString() + "] " + line)
@@ -56,6 +63,19 @@ Page {
         onTriggered: bridge.parseSegments(editor.text)
     }
 
+    // 解析成功后延时刷新预览
+    Timer {
+        id: previewTimer
+        interval: 1200
+        onTriggered: {
+            if (page.parseOk && !page.rendering)
+                bridge.makePreview(
+                    editor.text, atField.text, !whiteBg.checked,
+                    wSpin.value, hSpin.value, labelsChk.checked,
+                    mascotChk.checked ? mascotField.text : "")
+        }
+    }
+
     Connections {
         target: bridge
 
@@ -76,6 +96,9 @@ Page {
                 ? list.length + " 个章节 · 总时长 " + page.fmt(duration)
                 : ""
             statusLabel.color = "#2e7d32"
+            // 编辑后自动刷新预览 (只在已有预览且开启自动预览时)
+            if (page.hasPreview && autoPreviewChk.checked)
+                page.refreshPreview()
         }
         function onParseFailed(msg) {
             page.parseOk = false
@@ -86,6 +109,7 @@ Page {
         function onPreviewReady(url) {
             previewImage.source = ""
             previewImage.source = url
+            page.hasPreview = true
         }
         function onPreviewFailed(msg) {
             page.log("预览失败: " + msg)
@@ -283,6 +307,13 @@ Page {
                         }
                         RadioButton { id: whiteBg; text: "白底"; checked: true }
                         RadioButton { text: "透明" }
+                        CheckBox {
+                            id: autoPreviewChk
+                            text: "自动预览"
+                            checked: true
+                            ToolTip.visible: hovered
+                            ToolTip.text: "编辑文本后自动刷新预览 (停顿 1.2s)"
+                        }
                         Button {
                             text: "生成预览"
                             enabled: page.parseOk && !page.rendering

@@ -21,10 +21,12 @@ if str(ROOT) not in sys.path:
 
 import video_bar  # noqa: E402
 import video_interp  # noqa: E402
+import video_resize  # noqa: E402
 import video_speed  # noqa: E402
 import video_upscale  # noqa: E402
 from interp_worker import InterpWorker, suggest_batch_size as interp_batch  # noqa: E402
 from render_worker import RenderWorker  # noqa: E402
+from resize_worker import ResizeWorker, suggest_batch_size as resize_batch  # noqa: E402
 from speed_worker import SpeedWorker, suggest_batch_size  # noqa: E402
 from upscale_worker import UpscaleWorker, suggest_batch_size as upscale_batch  # noqa: E402
 
@@ -86,6 +88,11 @@ class Bridge(QObject):
     upscaleFileProgress = Signal(int, int)     # 行号, 0-100
     upscaleOverall = Signal(int)               # 整体 0-100
     upscaleFinished = Signal(bool, str, list)  # ok, 消息, 输出文件列表
+    resizeLog = Signal(str)                    # 分辨率缩小日志行
+    resizeFileState = Signal(int, str)         # 行号, 状态
+    resizeFileProgress = Signal(int, int)      # 行号, 0-100
+    resizeOverall = Signal(int)                # 整体 0-100
+    resizeFinished = Signal(bool, str, list)   # ok, 消息, 输出文件列表
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -93,6 +100,7 @@ class Bridge(QObject):
         self._speed_worker: SpeedWorker | None = None
         self._interp_worker: InterpWorker | None = None
         self._upscale_worker: UpscaleWorker | None = None
+        self._resize_worker: ResizeWorker | None = None
         self._current_file: Path | None = None
 
     # ------------------------------------------------------------------
@@ -510,3 +518,87 @@ class Bridge(QObject):
         if worker is not None and not worker.isRunning():
             worker.deleteLater()
         self.upscaleFinished.emit(ok, message, outputs)
+
+    # ------------------------------------------------------------------
+    # 视频分辨率缩小批量处理
+    # ------------------------------------------------------------------
+    @Slot(result=bool)
+    def resizeEncoderAvailable(self) -> bool:
+        """GUI 用来提示 NVENC GPU 编码是否可用。"""
+        return video_resize.supports_nvenc()
+
+    @Slot("QVariantList", "QVariantMap")
+    def startResizeConvert(self, files: list, opts: dict) -> None:
+        if self._resize_worker is not None and self._resize_worker.isRunning():
+            self.resizeLog.emit("已有缩小任务进行中")
+            return
+
+        preset = str(opts.get("preset", "1080p"))
+        if preset not in ("1080p", "720p", "480p", "custom"):
+            preset = "1080p"
+
+        try:
+            custom_w = int(opts.get("customW", 0) or 0)
+            custom_h = int(opts.get("customH", 0) or 0)
+        except (TypeError, ValueError):
+            custom_w, custom_h = 0, 0
+
+        encoder = str(opts.get("encoder", "auto"))
+        if encoder not in ("auto", "gpu", "cpu"):
+            encoder = "auto"
+
+        out_dir = str(opts.get("outDir") or "").strip()
+        if out_dir:
+            try:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                self.resizeFinished.emit(False, f"输出目录不可用: {exc}", [])
+                return
+
+        tasks: list[tuple[Path, Path]] = []
+        for f in files:
+            src = Path(_to_local(str(f)))
+            if not src.exists():
+                self.resizeLog.emit(f"文件不存在, 跳过: {src}")
+                continue
+            base = Path(out_dir) if out_dir else src.parent
+            try:
+                _, _, _, sw, sh = video_resize.probe_video(src)
+                _, _, label = video_resize._calc_target_size(sw, sh, preset, custom_w, custom_h)
+            except Exception:
+                label = preset
+            engine_tag = video_resize.pick_engine(encoder, video_resize.DEFAULT_FFMPEG)
+            tasks.append((src, base / video_resize.default_output_name(src, label, engine_tag)))
+        if not tasks:
+            self.resizeFinished.emit(False, "没有可处理的视频", [])
+            return
+
+        worker = ResizeWorker(
+            tasks, preset=preset, custom_w=custom_w, custom_h=custom_h,
+            encoder=encoder,
+            batch_size=int(opts.get("batchSize", 0)) or resize_batch(encoder),
+            keep_original=bool(opts.get("keepOriginal", True)),
+        )
+        worker.log.connect(self.resizeLog)
+        worker.fileState.connect(self.resizeFileState)
+        worker.fileProgress.connect(self.resizeFileProgress)
+        worker.overall.connect(self.resizeOverall)
+        worker.done.connect(self._on_resize_done)
+        self._resize_worker = worker
+
+        self.resizeLog.emit(
+            f"开始批量缩小: {len(tasks)} 个视频 -> {preset} "
+            f"(编码器: {encoder}, 并行: {worker._batch})")
+        worker.start()
+
+    @Slot()
+    def cancelResizeConvert(self) -> None:
+        if self._resize_worker is not None and self._resize_worker.isRunning():
+            self._resize_worker.cancel()
+            self.resizeLog.emit("正在取消…")
+
+    def _on_resize_done(self, ok: bool, message: str, outputs: list) -> None:
+        worker = self._resize_worker
+        if worker is not None and not worker.isRunning():
+            worker.deleteLater()
+        self.resizeFinished.emit(ok, message, outputs)

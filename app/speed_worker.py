@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """后台批量倍速转换线程: 并行处理视频队列, 通过信号回报进度。
 
-GPU NVENC 路径默认并行 batch_size=2 (实测 RTX 3060 2 路 1.5x, 3 路 CPU 先满),
-CPU libx264 路径 batch_size=1 (单路 24 核已经 5x 实时, 并行收益低)。
+GPU NVENC 路径默认并行 3 路, 但会按素材分辨率自动封顶 (4K→2 路, 2.7K→3 路),
+避免 6G 显存被打满导致 GPU 零吞吐卡死。CPU libx264 路径 batch_size=1。
 """
 
 from __future__ import annotations
@@ -47,6 +47,29 @@ class SpeedWorker(QThread):
         """请求取消; 所有正在跑的转换在下一进度点检查 cancel_cb 后终止。"""
         self._cancelled = True
 
+    def _apply_resolution_cap(self, batch: int) -> int:
+        """按素材分辨率下调并行路数 —— 4K 素材显存占用约为 2.7K 的 2 倍,
+
+        4 路并发会把 6G 显存吃满 (实测 5649/6144 MiB), 此时 GPU 占用 100%
+        但零吞吐, ffmpeg 卡死。故 4K 最多 2 路, 2.7K 最多 3 路。
+        """
+        if batch <= 1:
+            return 1
+        max_px = 0
+        for src, _ in self._tasks:
+            w, h = video_speed.probe_size(src)
+            max_px = max(max_px, w * h)
+        if max_px >= 7_000_000:      # 4K (3840×2160 ≈ 8.3Mpx)
+            cap, tag = 2, "4K"
+        elif max_px >= 3_400_000:    # 2.7K / 1440p
+            cap, tag = 3, "2.7K"
+        else:
+            return batch
+        if batch > cap:
+            self.log.emit(f"素材为 {tag}, 显存受限, 并行路数 {batch} → {cap}")
+            return cap
+        return batch
+
     def _run_one(self, i: int, src: Path, dst: Path) -> tuple[int, str]:
         """单个文件转换, 进度回调带行号方便外层发信号。"""
         last_pct = [-1]
@@ -66,6 +89,8 @@ class SpeedWorker(QThread):
         outputs: list[str] = []
         failed = 0
         n = len(self._tasks)
+
+        self._batch = self._apply_resolution_cap(self._batch)
 
         # 所有文件先标记 "等待" / 初始化进度, 让 GUI 一次渲染好
         for i, (src, _) in enumerate(self._tasks):
