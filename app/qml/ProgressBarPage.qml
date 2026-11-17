@@ -183,7 +183,7 @@ Page {
                         font.family: "Consolas"
                         font.pixelSize: 13
                         wrapMode: TextEdit.NoWrap
-                        placeholderText: "# 每行一个章节: 结束时间, 标题\n00:06, 片头\n00:14, 第一部分"
+                        placeholderText: "# 每行一个章节: 结束时间 标题\n0135 吴山\n0230 凤凰山"
                         onTextChanged: parseTimer.restart()
                     }
                 }

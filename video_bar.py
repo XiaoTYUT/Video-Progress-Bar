@@ -3,13 +3,15 @@
 视频进度条生成器 (demo)
 
 输入: 包含进度条时间段(章节)信息的文本文件, 每行一个时间段:
-    结束时间, 标题(可省略)            # 开始时间自动接上一段, 第一段从 0 开始
-    开始时间, 结束时间, 标题(可省略)   # 也可显式指定区间(兼容旧格式)
+    结束时间 标题(可省略)              # 开始时间自动接上一段, 第一段从 0 开始
+    开始时间 结束时间 标题(可省略)     # 也可显式指定区间(兼容旧格式)
     例:
-        15, 开场
-        01:20 第一章
-        00:15 - 01:20 显式区间
-    时间支持: 秒(12 / 12.5)、MM:SS、HH:MM:SS(末尾可带小数)
+        0135 吴山
+        0230 凤凰山
+        0355 吴山新村
+        0417 清河坊
+    时间支持: MMSS(0417=4分17秒)、秒(12 / 12.5)、MM:SS、HH:MM:SS(末尾可带小数)
+    分隔符: 空格或逗号均可
     # 开头为注释, 空行忽略
 
 输出:
@@ -79,10 +81,17 @@ _TOKEN_RE = re.compile(
 
 
 def parse_time(token: str) -> float:
-    """把 '12' / '01:23.5' / '1:02:03' 解析为秒。"""
+    """把 '12' / '01:23.5' / '1:02:03' / '0417'(MMSS) 解析为秒。"""
     token = token.strip().rstrip("sS")
     if not token:
         raise ValueError("空时间值")
+    # 4 位纯数字 → MMSS 格式 (如 0417 = 4分17秒)
+    if re.fullmatch(r"\d{4}", token):
+        minutes = int(token[:2])
+        secs = int(token[2:])
+        if secs >= 60:
+            raise ValueError(f"秒数必须在 00-59 之间: {token!r}")
+        return minutes * 60 + secs
     parts = token.split(":")
     if len(parts) > 3 or any(p == "" for p in parts):
         raise ValueError(f"无法解析的时间: {token!r}")
@@ -101,8 +110,10 @@ def parse_segments_file(path: str | Path) -> list[Segment]:
     """解析时间段文件, 返回按开始时间排序的 Segment 列表。
 
     每行两种写法:
-        结束时间, 标题(可省略)           # 开始时间自动接上一段, 第一段从 0 开始
-        开始时间, 结束时间, 标题(可省略)  # 显式区间(兼容旧格式)
+        结束时间 标题(可省略)            # 开始时间自动接上一段, 第一段从 0 开始
+        开始时间 结束时间 标题(可省略)   # 显式区间(兼容旧格式)
+    分隔符: 空格或逗号均可
+    时间格式: MMSS(0417=4分17秒) / 秒(12) / MM:SS(4:17) / HH:MM:SS
     """
     lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
     segments: list[Segment] = []
