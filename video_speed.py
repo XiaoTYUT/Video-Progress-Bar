@@ -153,7 +153,9 @@ def convert_video(src: str | Path, dst: str | Path, *,
 
     if has_audio:
         cmd += ["-af", _atempo_chain(speed), "-c:a", "aac", "-b:a", "192k"]
-    cmd += ["-movflags", "+faststart", str(dst)]
+    # 不用 -movflags +faststart: 它会在大文件上触发一遍静默的整文件重写
+    # (moov 前移), 期间无任何进度输出, 既慢又会被看门狗误判为卡死
+    cmd += [str(dst)]
 
     # ---- 跑命令, 后台线程读 stdout + queue, 每 0.25s 轮询 cancel ----
     import queue as _queue
@@ -178,20 +180,32 @@ def convert_video(src: str | Path, dst: str | Path, *,
 
     eof = False
     last_activity = time.time()
+    last_size = -1
+    last_size_check = 0.0
     while not eof or proc.poll() is None:
         if cancel_cb is not None and cancel_cb():
             proc.kill(); proc.wait(); log.close()
             raise RuntimeError("已取消")
-        # 卡死看门狗: ffmpeg 每 ~0.5s 输出一次进度, 长时间无任何输出说明
-        # GPU 显存被打满 / 驱动卡死, 此时进程会 100% 占卡但零吞吐, 必须中止
+        # 卡死看门狗: ffmpeg 编码时每 ~0.5s 输出一次进度; 收尾阶段
+        # (写 moov / 刷盘) 可能长时间静默, 故把输出文件还在变大也算存活
         if stall_timeout > 0 and time.time() - last_activity > stall_timeout:
             proc.kill(); proc.wait(); log.close()
             raise RuntimeError(
-                f"ffmpeg 已 {int(stall_timeout)} 秒无任何输出, 判定为卡死"
-                "(多为显存不足), 已中止; 请把并行路数降到 2 或 1 后重试")
+                f"ffmpeg 已 {int(stall_timeout)} 秒无任何输出且输出文件无增长, "
+                "判定为卡死, 已中止; 请检查显存/磁盘或降低并行路数后重试")
         try:
             line = lines.get(timeout=0.25)
         except _queue.Empty:
+            now = time.time()
+            if now - last_size_check >= 1.0:
+                last_size_check = now
+                try:
+                    size = dst.stat().st_size
+                except OSError:
+                    size = 0
+                if size != last_size:
+                    last_size = size
+                    last_activity = now
             continue
         last_activity = time.time()
         if line == "__EOF__":

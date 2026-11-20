@@ -45,6 +45,7 @@ class ResizeWorker(QThread):
         self._custom_h = custom_h
         self._encoder = encoder
         self._batch = max(1, min(batch_size, len(tasks)))
+        self._n = len(tasks)
         self._keep = keep_original
         self._cancelled = False
 
@@ -53,6 +54,10 @@ class ResizeWorker(QThread):
 
     def _run_one(self, i: int, src: Path, dst: Path) -> tuple[int, str]:
         last_pct = [-1]
+
+        # 真正拿到线程才开始, 避免排队任务在日志里看起来同时在跑
+        self.fileState.emit(i, "缩小中")
+        self.log.emit(f"[{i + 1}/{self._n}] 开始  {src.name}")
 
         def on_pct(pct: int) -> None:
             if pct != last_pct[0]:
@@ -81,8 +86,6 @@ class ResizeWorker(QThread):
             for i, (src, dst) in enumerate(self._tasks):
                 if self._cancelled:
                     break
-                self.fileState.emit(i, "缩小中")
-                self.log.emit(f"[{i + 1}/{n}] 开始  {src.name}")
                 fut = ex.submit(self._run_one, i, src, dst)
                 future_to_idx[fut] = i
 

@@ -40,6 +40,7 @@ class SpeedWorker(QThread):
         self._tasks = tasks            # [(源文件, 输出文件)]
         self._speed, self._fps, self._encoder = speed, fps, encoder
         self._batch = max(1, min(batch_size, len(tasks)))
+        self._n = len(tasks)
         self._keep = keep_original
         self._cancelled = False
 
@@ -74,6 +75,10 @@ class SpeedWorker(QThread):
         """单个文件转换, 进度回调带行号方便外层发信号。"""
         last_pct = [-1]
 
+        # 真正拿到线程才开始, 避免排队任务在日志里看起来同时在跑
+        self.fileState.emit(i, "转换中")
+        self.log.emit(f"[{i + 1}/{self._n}] 开始  {src.name}")
+
         def on_pct(pct: int) -> None:
             if pct != last_pct[0]:
                 last_pct[0] = pct
@@ -104,8 +109,6 @@ class SpeedWorker(QThread):
             for i, (src, dst) in enumerate(self._tasks):
                 if self._cancelled:
                     break
-                self.fileState.emit(i, "转换中")
-                self.log.emit(f"[{i + 1}/{n}] 开始  {src.name}")
                 fut = ex.submit(self._run_one, i, src, dst)
                 future_to_idx[fut] = i
 

@@ -176,7 +176,9 @@ def resize_video(src: str | Path, dst: str | Path, *,
     else:
         cmd += ["-an"]
 
-    cmd += ["-movflags", "+faststart", str(dst)]
+    # 不用 -movflags +faststart: 大文件会触发一遍静默的整文件重写 (moov 前移),
+    # 期间无任何进度输出, 既慢又会被看门狗误判为卡死
+    cmd += [str(dst)]
 
     # ---- 跑命令 ----
     import queue as _queue
@@ -201,17 +203,32 @@ def resize_video(src: str | Path, dst: str | Path, *,
 
     eof = False
     last_activity = time.time()
+    last_size = -1
+    last_size_check = 0.0
     while not eof or proc.poll() is None:
         if cancel_cb is not None and cancel_cb():
             proc.kill(); proc.wait(); log.close()
             raise RuntimeError("已取消")
+        # 编码时每 ~0.5s 有进度输出; 收尾写 moov / 刷盘阶段可能长时间静默,
+        # 所以输出文件还在变大也算存活, 避免把正常收尾误判为卡死
         if stall_timeout > 0 and time.time() - last_activity > stall_timeout:
             proc.kill(); proc.wait(); log.close()
             raise RuntimeError(
-                f"ffmpeg 已 {int(stall_timeout)} 秒无任何输出, 判定为卡死, 已中止")
+                f"ffmpeg 已 {int(stall_timeout)} 秒无任何输出且输出文件无增长, "
+                "判定为卡死, 已中止; 请检查显存/磁盘或降低并行路数后重试")
         try:
             line = lines.get(timeout=0.25)
         except _queue.Empty:
+            now = time.time()
+            if now - last_size_check >= 1.0:
+                last_size_check = now
+                try:
+                    size = dst.stat().st_size
+                except OSError:
+                    size = 0
+                if size != last_size:
+                    last_size = size
+                    last_activity = now
             continue
         last_activity = time.time()
         if line == "__EOF__":
