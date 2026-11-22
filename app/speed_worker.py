@@ -71,6 +71,12 @@ class SpeedWorker(QThread):
             return cap
         return batch
 
+    def _emit_overall(self) -> None:
+        """整体进度 = 各文件当前进度的均值, 单调不减。"""
+        n = len(self._pcts)
+        if n:
+            self.overall.emit(sum(self._pcts) // n)
+
     def _run_one(self, i: int, src: Path, dst: Path) -> tuple[int, str]:
         """单个文件转换, 进度回调带行号方便外层发信号。"""
         last_pct = [-1]
@@ -82,7 +88,9 @@ class SpeedWorker(QThread):
         def on_pct(pct: int) -> None:
             if pct != last_pct[0]:
                 last_pct[0] = pct
+                self._pcts[i] = pct
                 self.fileProgress.emit(i, pct)
+                self._emit_overall()
 
         engine = video_speed.convert_video(
             src, dst, speed=self._speed, fps=self._fps,
@@ -94,6 +102,7 @@ class SpeedWorker(QThread):
         outputs: list[str] = []
         failed = 0
         n = len(self._tasks)
+        self._pcts = [0] * n          # 各文件当前进度, 供整体进度取均值
 
         self._batch = self._apply_resolution_cap(self._batch)
 
@@ -102,6 +111,7 @@ class SpeedWorker(QThread):
             self.fileState.emit(i, "等待")
             self.fileProgress.emit(i, 0)
             self.log.emit(f"[{i + 1}/{n}] 排队  {src.name}")
+        self.overall.emit(0)
 
         # 并行 dispatch —— 每个 ffmpeg 是独立子进程, 多线程派发无 IO 瓶颈
         with ThreadPoolExecutor(max_workers=self._batch) as ex:
@@ -137,7 +147,9 @@ class SpeedWorker(QThread):
 
                 outputs.append(str(dst))
                 self.fileState.emit(i, "完成")
+                self._pcts[i] = 100
                 self.fileProgress.emit(i, 100)
+                self._emit_overall()
                 self.log.emit(f"[{i + 1}/{n}] 完成  {src.name}  引擎: {engine}")
                 if not self._keep:
                     try:
