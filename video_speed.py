@@ -89,6 +89,33 @@ def probe_size(path: str | Path, ffprobe: str = DEFAULT_FFPROBE) -> tuple[int, i
         return 0, 0
 
 
+_GIB = 1024 ** 3
+
+# h264 cq20 / crf18 实测约 0.25 bit/像素 (4K60 约 120 Mbps), 用于预估输出体积
+_BITS_PER_PIXEL = 0.25
+
+
+def estimate_output_bytes(duration: float, speed: float,
+                          width: int, height: int, fps: int) -> int:
+    """粗估输出文件体积(字节); 参数缺失时返回 0 表示不预估。"""
+    if duration <= 0 or width <= 0 or height <= 0:
+        return 0
+    out_duration = duration / speed
+    return int(width * height * fps * _BITS_PER_PIXEL * out_duration / 8)
+
+
+def _explain_exit_code(code: int) -> str:
+    """把 ffmpeg 退出码转为可读原因。Windows 上负值会以 4294967268 形式返回。"""
+    signed = code - 2 ** 32 if code >= 2 ** 31 else code
+    hints = {
+        -28: "磁盘空间不足 (No space left on device)",
+        -12: "显存或内存不足 (Out of memory)",
+        -5: "读写 I/O 错误",
+    }
+    hint = hints.get(signed)
+    return f"ffmpeg 编码失败(退出码 {signed})" + (f": {hint}" if hint else "")
+
+
 def _atempo_chain(speed: float) -> str:
     """atempo 单实例取值范围有限, 超过 2 倍时拆成 2.0 连乘。"""
     parts: list[str] = []
@@ -129,6 +156,16 @@ def convert_video(src: str | Path, dst: str | Path, *,
     duration, has_audio, src_codec = probe_video(src, ffprobe)
     out_duration = duration / speed if duration > 0 else 0.0
     engine = pick_engine(src_codec, encoder, ffmpeg)
+
+    # 预检磁盘空间 —— 4K60 输出可达数 GB/条, 否则要等跑完几十分钟才在收尾报 -28
+    w, h = probe_size(src, ffprobe)
+    need = estimate_output_bytes(duration, speed, w, h, fps)
+    if need and dst.parent.exists():
+        free = shutil.disk_usage(dst.parent).free
+        if free < need:
+            raise RuntimeError(
+                f"磁盘空间不足: 预计输出约 {need / _GIB:.1f} GB, "
+                f"{dst.parent} 仅剩 {free / _GIB:.1f} GB, 已跳过 (未开始转换)")
 
     # 构造 ffmpeg 命令 —— 两条路径共用滤镜/音频, 只差异在解码 + 编码
     cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]
@@ -226,7 +263,7 @@ def convert_video(src: str | Path, dst: str | Path, *,
     proc.wait()
     log.close()
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg 编码失败(退出码 {proc.returncode}), 日志: {log.name}")
+        raise RuntimeError(f"{_explain_exit_code(proc.returncode)}, 日志: {log.name}")
     if progress_cb is not None:
         progress_cb(100)
     return engine
