@@ -14,10 +14,9 @@ import json
 import re
 import shutil
 import subprocess
-import tempfile
-import threading
-import time
 from pathlib import Path
+
+import ffmpeg_job
 
 DEFAULT_FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 DEFAULT_FFPROBE = shutil.which("ffprobe") or "ffprobe"
@@ -104,18 +103,6 @@ def estimate_output_bytes(duration: float, speed: float,
     return int(width * height * fps * _BITS_PER_PIXEL * out_duration / 8)
 
 
-def _explain_exit_code(code: int) -> str:
-    """把 ffmpeg 退出码转为可读原因。Windows 上负值会以 4294967268 形式返回。"""
-    signed = code - 2 ** 32 if code >= 2 ** 31 else code
-    hints = {
-        -28: "磁盘空间不足 (No space left on device)",
-        -12: "显存或内存不足 (Out of memory)",
-        -5: "读写 I/O 错误",
-    }
-    hint = hints.get(signed)
-    return f"ffmpeg 编码失败(退出码 {signed})" + (f": {hint}" if hint else "")
-
-
 def _atempo_chain(speed: float) -> str:
     """atempo 单实例取值范围有限, 超过 2 倍时拆成 2.0 连乘。"""
     parts: list[str] = []
@@ -154,7 +141,6 @@ def convert_video(src: str | Path, dst: str | Path, *,
     """
     src, dst = Path(src), Path(dst)
     duration, has_audio, src_codec = probe_video(src, ffprobe)
-    out_duration = duration / speed if duration > 0 else 0.0
     engine = pick_engine(src_codec, encoder, ffmpeg)
 
     # 预检磁盘空间 —— 4K60 输出可达数 GB/条, 否则要等跑完几十分钟才在收尾报 -28
@@ -167,103 +153,38 @@ def convert_video(src: str | Path, dst: str | Path, *,
                 f"磁盘空间不足: 预计输出约 {need / _GIB:.1f} GB, "
                 f"{dst.parent} 仅剩 {free / _GIB:.1f} GB, 已跳过 (未开始转换)")
 
-    # 构造 ffmpeg 命令 —— 两条路径共用滤镜/音频, 只差异在解码 + 编码
-    cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]
-
     # 硬解: cuvid 只支持 h264/hevc/av1/vp9, 不支持 PNG/ProRes 等
+    decode_args: list[str] = []
     if engine == "nvenc" and src_codec in CUVID_CODECS:
-        cmd += ["-hwaccel", "cuda", "-c:v", f"{src_codec}_cuvid"]
+        decode_args = ["-hwaccel", "cuda", "-c:v", f"{src_codec}_cuvid"]
 
-    cmd += ["-i", str(src)]
-
-    vf = f"setpts=PTS/{speed:.6g},fps={fps}"
+    # PTS-STARTPTS: 分块编码时 -ss 会把时间戳整体后移, 先归零保证每块从 0 开始
+    vf = f"setpts=(PTS-STARTPTS)/{speed:.6g},fps={fps}"
     if engine == "nvenc":
         # NVENC 白名单参数: preset p1-p7, cq 质量模式, b:v=0 让 cq 决定码率
         # pix_fmt yuv420p 强制 8-bit 输出 —— DJI / iPhone Main 10 档 HEVC 源
         # (yuv420p10le) 直接喂给 h264_nvenc 会报 "10 bit encode not supported"
-        cmd += ["-vf", vf,
-                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0",
-                "-pix_fmt", "yuv420p"]
+        video_args = ["-vf", vf,
+                      "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0",
+                      "-pix_fmt", "yuv420p"]
     else:
-        cmd += ["-vf", vf,
-                "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"]
+        video_args = ["-vf", vf,
+                      "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                      "-pix_fmt", "yuv420p"]
 
     if has_audio:
-        cmd += ["-af", _atempo_chain(speed), "-c:a", "aac", "-b:a", "192k"]
-    # 不用 -movflags +faststart: 它会在大文件上触发一遍静默的整文件重写
-    # (moov 前移), 期间无任何进度输出, 既慢又会被看门狗误判为卡死
-    cmd += [str(dst)]
+        audio_args = ["-af", _atempo_chain(speed), "-c:a", "aac", "-b:a", "192k"]
+        map_args = ["-map", "0:v:0", "-map", "0:a:0?"]
+    else:
+        audio_args = ["-an"]
+        map_args = ["-map", "0:v:0"]
 
-    # ---- 跑命令, 后台线程读 stdout + queue, 每 0.25s 轮询 cancel ----
-    import queue as _queue
-    log = tempfile.NamedTemporaryFile(mode="wb", suffix=".log",
-                                      delete=False, prefix="ffmpeg_speed_")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=log,
-                            text=True, encoding="utf-8", errors="replace",
-                            bufsize=1)
-    assert proc.stdout is not None
-    last_pct = -1
-    lines: _queue.Queue[str] = _queue.Queue()
-
-    def _reader() -> None:
-        try:
-            for ln in proc.stdout:
-                lines.put(ln)
-        except Exception:
-            pass
-        lines.put("__EOF__")
-
-    threading.Thread(target=_reader, daemon=True).start()
-
-    eof = False
-    last_activity = time.time()
-    last_size = -1
-    last_size_check = 0.0
-    while not eof or proc.poll() is None:
-        if cancel_cb is not None and cancel_cb():
-            proc.kill(); proc.wait(); log.close()
-            raise RuntimeError("已取消")
-        # 卡死看门狗: ffmpeg 编码时每 ~0.5s 输出一次进度; 收尾阶段
-        # (写 moov / 刷盘) 可能长时间静默, 故把输出文件还在变大也算存活
-        if stall_timeout > 0 and time.time() - last_activity > stall_timeout:
-            proc.kill(); proc.wait(); log.close()
-            raise RuntimeError(
-                f"ffmpeg 已 {int(stall_timeout)} 秒无任何输出且输出文件无增长, "
-                "判定为卡死, 已中止; 请检查显存/磁盘或降低并行路数后重试")
-        try:
-            line = lines.get(timeout=0.25)
-        except _queue.Empty:
-            now = time.time()
-            if now - last_size_check >= 1.0:
-                last_size_check = now
-                try:
-                    size = dst.stat().st_size
-                except OSError:
-                    size = 0
-                if size != last_size:
-                    last_size = size
-                    last_activity = now
-            continue
-        last_activity = time.time()
-        if line == "__EOF__":
-            eof = True; continue
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith("out_time_us=") and out_duration > 0:
-            try:
-                us = int(line.split("=", 1)[1])
-            except ValueError:
-                continue
-            pct = min(99, int(us / 1e6 / out_duration * 100))
-            if pct != last_pct:
-                last_pct = pct
-                if progress_cb is not None:
-                    progress_cb(pct)
-    proc.wait()
-    log.close()
-    if proc.returncode != 0:
-        raise RuntimeError(f"{_explain_exit_code(proc.returncode)}, 日志: {log.name}")
-    if progress_cb is not None:
-        progress_cb(100)
+    # 分块编码 + 断点续接: 卡死后已算好的分片保留, 重跑只补缺失的块
+    ffmpeg_job.render_with_resume(
+        src, dst, duration=duration, speed=speed,
+        decode_args=decode_args, map_args=map_args,
+        video_args=video_args, audio_args=audio_args,
+        ffmpeg=ffmpeg, ffprobe=ffprobe,
+        progress_cb=progress_cb, cancel_cb=cancel_cb,
+        stall_timeout=stall_timeout)
     return engine

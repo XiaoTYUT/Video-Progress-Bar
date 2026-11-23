@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+import ffmpeg_job
 import video_speed
 
 
@@ -48,11 +49,13 @@ class SpeedWorker(QThread):
         """请求取消; 所有正在跑的转换在下一进度点检查 cancel_cb 后终止。"""
         self._cancelled = True
 
-    def _apply_resolution_cap(self, batch: int) -> int:
-        """按素材分辨率下调并行路数 —— 4K 素材显存占用约为 2.7K 的 2 倍,
+    def _apply_parallel_caps(self, batch: int) -> int:
+        """按素材分辨率和空闲显存双重封顶并行路数。
 
-        4 路并发会把 6G 显存吃满 (实测 5649/6144 MiB), 此时 GPU 占用 100%
-        但零吞吐, ffmpeg 卡死。故 4K 最多 2 路, 2.7K 最多 3 路。
+        4K 素材单路显存占用约为 2.7K 的 2 倍, 4 路并发会把 6G 显存吃满
+        (实测 5649/6144 MiB), 此时 GPU 占用 100% 但零吞吐, ffmpeg 卡死。
+        先按分辨率封顶 (4K→2, 2.7K→3), 再按 nvidia-smi 的实时空闲显存封顶,
+        避免剪映/浏览器等已占显存时仍按老路数并发。
         """
         if batch <= 1:
             return 1
@@ -65,10 +68,16 @@ class SpeedWorker(QThread):
         elif max_px >= 3_400_000:    # 2.7K / 1440p
             cap, tag = 3, "2.7K"
         else:
-            return batch
+            cap, tag = batch, ""
         if batch > cap:
             self.log.emit(f"素材为 {tag}, 显存受限, 并行路数 {batch} → {cap}")
-            return cap
+            batch = cap
+        if batch <= 1:
+            return batch
+        per_stream = 1800 if max_px >= 7_000_000 else (1000 if max_px >= 3_400_000 else 600)
+        batch, note = ffmpeg_job.vram_limited_batch(batch, per_stream)
+        if note:
+            self.log.emit(note + ", 已下调避免显存打满卡死")
         return batch
 
     def _emit_overall(self) -> None:
@@ -104,7 +113,7 @@ class SpeedWorker(QThread):
         n = len(self._tasks)
         self._pcts = [0] * n          # 各文件当前进度, 供整体进度取均值
 
-        self._batch = self._apply_resolution_cap(self._batch)
+        self._batch = self._apply_parallel_caps(self._batch)
 
         # 所有文件先标记 "等待" / 初始化进度, 让 GUI 一次渲染好
         for i, (src, _) in enumerate(self._tasks):

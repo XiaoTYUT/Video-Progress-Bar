@@ -12,6 +12,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
+import ffmpeg_job
 import video_resize
 
 
@@ -52,6 +53,20 @@ class ResizeWorker(QThread):
     def cancel(self) -> None:
         self._cancelled = True
 
+    def _apply_parallel_caps(self, batch: int) -> int:
+        """按素材分辨率 + 实时空闲显存封顶并行路数, 避免显存打满导致卡死。"""
+        if batch <= 1:
+            return 1
+        max_px = 0
+        for src, _ in self._tasks:
+            _, _, _, w, h = video_resize.probe_video(src)
+            max_px = max(max_px, w * h)
+        per_stream = 1200 if max_px >= 7_000_000 else 700
+        batch, note = ffmpeg_job.vram_limited_batch(batch, per_stream)
+        if note:
+            self.log.emit(note + ", 已下调避免显存打满卡死")
+        return batch
+
     def _run_one(self, i: int, src: Path, dst: Path) -> tuple[int, str]:
         last_pct = [-1]
 
@@ -75,6 +90,8 @@ class ResizeWorker(QThread):
         outputs: list[str] = []
         failed = 0
         n = len(self._tasks)
+
+        self._batch = self._apply_parallel_caps(self._batch)
 
         for i, (src, _) in enumerate(self._tasks):
             self.fileState.emit(i, "等待")
